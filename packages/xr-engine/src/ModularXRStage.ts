@@ -71,6 +71,7 @@ export interface StageCallbacks {
   onRequestSaveScene?: (scene: MxrScene) => string;
   onRequestListScenes?: () => SavedSceneSlotSummary[];
   onRequestLoadScene?: (slotId: string) => MxrScene | null;
+  onRequestToggleAudio?: () => Promise<boolean> | boolean;
   onRequestPanic?: (scene: MxrScene) => void;
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   onSelectionChange?: (selected: SelectedStageEntity | null) => void;
@@ -150,6 +151,7 @@ export class ModularXRStage {
 
   private selectedEntity: SelectedStageEntity | null = null;
   private focusedRackId: string | null = null;
+  private xrMode: 'vr' | 'mr' = 'vr';
   private activeCableOp: ActiveCableOperation | null = null;
   private pendingPaletteCard: {
     spec: PaletteItemSpec;
@@ -212,6 +214,7 @@ export class ModularXRStage {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
+      alpha: true,
       powerPreference: 'high-performance'
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -425,6 +428,7 @@ export class ModularXRStage {
           this.finishGrabDrop(this.xrMovingModuleId, this.xrMovingRackId);
           this.xrMovingModuleId = null;
           this.xrMovingRackId = null;
+          this.focusHud.hide();
         }
         if (this.xrLocomotionGrab) {
           this.xrLocomotionGrab = false;
@@ -873,6 +877,7 @@ export class ModularXRStage {
   triggerPanic(): void {
     if (!this.currentScene) return;
     this.cancelActiveCableOp();
+    this.clearTelemetry();
     this.callbacks.onRequestPanic?.(this.currentScene);
     this.callbacks.onStatusReadout?.('PANIC: ALL SIGNALS & BUFFERS RESET');
   }
@@ -1407,6 +1412,14 @@ export class ModularXRStage {
     }
   }
 
+  clearTelemetry(): void {
+    this.latestRmsL = 0;
+    this.latestRmsR = 0;
+    this.latestPeakL = 0;
+    this.latestPeakR = 0;
+    this.latestPortVoltages.fill(0);
+  }
+
   pushTelemetry(
     rmsL: number,
     rmsR: number,
@@ -1459,13 +1472,42 @@ export class ModularXRStage {
     this.uiAscendThrust = val;
   }
 
-  async enterWebXR(): Promise<boolean> {
+  getXrMode(): 'vr' | 'mr' {
+    return this.xrMode;
+  }
+
+  setXrMode(mode: 'vr' | 'mr'): void {
+    this.xrMode = mode;
+    this.systemMenu3D.setXrMode(mode);
+  }
+
+  setAudioPlayingState(playing: boolean): void {
+    this.systemMenu3D.setAudioPlaying(playing);
+  }
+
+  async enterWebXR(modeOverride?: 'vr' | 'mr'): Promise<boolean> {
     const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
     if (!xr) return false;
-    const supported = await xr.isSessionSupported('immersive-vr');
+    const mode = modeOverride ?? this.xrMode;
+    const sessionMode: XRSessionMode = mode === 'mr' ? 'immersive-ar' : 'immersive-vr';
+    const supported = await xr.isSessionSupported(sessionMode);
     if (!supported) return false;
-    const session = await xr.requestSession('immersive-vr', {
+    const session = await xr.requestSession(sessionMode, {
       optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+    });
+    if (mode === 'mr') {
+      this.renderer.setClearAlpha(0);
+      this.scene.background = null;
+      this.scene.fog = null;
+    } else {
+      this.renderer.setClearAlpha(1);
+      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
+      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
+    }
+    session.addEventListener('end', () => {
+      this.renderer.setClearAlpha(1);
+      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
+      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
     });
     await this.renderer.xr.setSession(session);
     return true;
@@ -1521,6 +1563,11 @@ export class ModularXRStage {
         this.activeControl.color,
         true
       );
+      return;
+    }
+
+    if (this.dragMode === 'move_module' || this.dragMode === 'move_rack' || this.xrMovingModuleId || this.xrMovingRackId) {
+      this.updateGrabFocusHud();
       return;
     }
 
@@ -1761,10 +1808,26 @@ export class ModularXRStage {
             this.systemMenu3D.close();
             this.createNewEmptyScene();
             break;
+          case 'toggle_groove':
+            void Promise.resolve(this.callbacks.onRequestToggleAudio?.()).then((playing) => {
+              if (typeof playing === 'boolean') {
+                this.setAudioPlayingState(playing);
+                this.callbacks.onStatusReadout?.(playing ? 'AUDIO: GROOVE PLAYING' : 'AUDIO: STOPPED');
+              }
+            });
+            break;
           case 'panic':
             this.systemMenu3D.close();
             this.triggerPanic();
             break;
+          case 'toggle_xr_mode': {
+            const nextMode = this.xrMode === 'vr' ? 'mr' : 'vr';
+            this.setXrMode(nextMode);
+            this.callbacks.onStatusReadout?.(
+              nextMode === 'vr' ? 'XR MODE: VR (OPAQUE STUDIO)' : 'XR MODE: MR (PASSTHROUGH)'
+            );
+            break;
+          }
           case 'share_stage':
             this.callbacks.onStatusReadout?.('SHARE STAGE: RESERVED FOR PHASE 4');
             break;
@@ -2064,6 +2127,70 @@ export class ModularXRStage {
     this.moveOffset.copy(objPos).sub(hitPoint);
   }
 
+  private updateGrabFocusHud(): void {
+    const modId = this.movingModuleId ?? this.xrMovingModuleId;
+    if (modId) {
+      const mv = this.builder.movableModules.get(modId);
+      if (mv) {
+        this.focusHud.showOnTarget(
+          mv.hitMesh,
+          this.camera,
+          modId.toUpperCase(),
+          'MOVING · RELEASE TO SNAP',
+          STUDIO_PALETTE_5[2].hex,
+          true
+        );
+        return;
+      }
+    }
+    const rackId = this.movingRackId ?? this.xrMovingRackId;
+    if (rackId) {
+      const rEntry = this.builder.movableRacks.get(rackId);
+      if (rEntry) {
+        const rack = this.currentScene?.racks?.find((r) => r.id === rackId);
+        this.focusHud.showOnTarget(
+          rEntry.hitMeshes[0] ?? rEntry.group,
+          this.camera,
+          `RACK ${(rack?.title ?? rackId).toUpperCase()}`,
+          'MOVING · RELEASE TO DROP',
+          STUDIO_PALETTE_5[2].hex,
+          true
+        );
+        return;
+      }
+    }
+    this.focusHud.hide();
+  }
+
+  private translateHeldDesktopObject(delta: THREE.Vector3): void {
+    if (!this.currentScene || delta.lengthSq() < 1e-12) return;
+    if (this.dragMode === 'move_module' && this.movingModuleId) {
+      this.movePlane.translate(delta);
+      const mv = this.builder.movableModules.get(this.movingModuleId);
+      const mod = this.currentScene.modules.find((m) => m.id === this.movingModuleId);
+      if (mv && mod) {
+        const nextY = Math.max(0.25, mv.root.position.y + delta.y);
+        mv.root.position.set(mv.root.position.x + delta.x, nextY, mv.root.position.z + delta.z);
+        mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+        this.cables3D.refreshTransforms(this.builder.jackMap);
+        this.updateGrabFocusHud();
+      }
+    } else if (this.dragMode === 'move_rack' && this.movingRackId) {
+      this.movePlane.translate(delta);
+      const rEntry = this.builder.movableRacks.get(this.movingRackId);
+      const rack = this.currentScene.racks?.find((r) => r.id === this.movingRackId);
+      if (rEntry && rack) {
+        const nextY = Math.max(1.06, rEntry.group.position.y + delta.y);
+        rEntry.group.position.set(rEntry.group.position.x + delta.x, nextY, rEntry.group.position.z + delta.z);
+        rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
+        propagateRackTransformToModules(this.currentScene, rack);
+        this.cables3D.refreshTransforms(this.builder.jackMap);
+        this.syncTargetRackUI();
+        this.updateGrabFocusHud();
+      }
+    }
+  }
+
   private bindInputHandlers(): void {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -2182,6 +2309,7 @@ export class ModularXRStage {
             mv.root.position.set(pt.x, Math.max(0.25, pt.y), pt.z);
             mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
             this.cables3D.refreshTransforms(this.builder.jackMap);
+            this.updateGrabFocusHud();
           }
         }
       } else if (this.dragMode === 'move_rack' && this.movingRackId && this.currentScene) {
@@ -2196,6 +2324,7 @@ export class ModularXRStage {
             propagateRackTransformToModules(this.currentScene, rack);
             this.cables3D.refreshTransforms(this.builder.jackMap);
             this.syncTargetRackUI();
+            this.updateGrabFocusHud();
           }
         }
       } else if (this.dragMode === 'cable' && this.activeCableOp) {
@@ -2259,6 +2388,7 @@ export class ModularXRStage {
         }
       } else if (this.dragMode === 'move_module' || this.dragMode === 'move_rack') {
         this.finishGrabDrop(this.movingModuleId, this.movingRackId);
+        this.focusHud.hide();
       } else if (this.dragMode === 'cable' && this.activeCableOp) {
         const movedPx = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
         if (this.activeCableOp.mode === 'relocate_cable') {
@@ -2312,7 +2442,9 @@ export class ModularXRStage {
         }
         const forward = new THREE.Vector3();
         this.camera.getWorldDirection(forward);
-        this.locomotion.rigGroup.position.addScaledVector(forward, -e.deltaY * 0.0012);
+        const delta = forward.multiplyScalar(-e.deltaY * 0.0012);
+        this.locomotion.rigGroup.position.add(delta);
+        this.translateHeldDesktopObject(delta);
       },
       { passive: false }
     );
@@ -2483,6 +2615,7 @@ export class ModularXRStage {
           mv.root.position.set(this.tmpVecA.x, Math.max(0.25, this.tmpVecA.y), this.tmpVecA.z);
           mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
           this.cables3D.refreshTransforms(this.builder.jackMap);
+          this.updateGrabFocusHud();
         }
       } else if (this.xrMovingRackId && this.currentScene) {
         this.aimRayFromController(rightCtrl);
@@ -2495,6 +2628,7 @@ export class ModularXRStage {
           propagateRackTransformToModules(this.currentScene, rack);
           this.cables3D.refreshTransforms(this.builder.jackMap);
           this.syncTargetRackUI();
+          this.updateGrabFocusHud();
         }
       } else {
         this.aimRayFromController(rightCtrl);
@@ -2525,7 +2659,12 @@ export class ModularXRStage {
     };
 
     if (!this.keyboard3D.isOpen && (input.forward !== 0 || input.right !== 0 || input.ascend !== 0 || this.locomotion.velocity.lengthSq() > 1e-5)) {
+      this.tmpVecA.copy(this.locomotion.rigGroup.position);
       this.locomotion.step(input, dt);
+      if (this.dragMode === 'move_module' || this.dragMode === 'move_rack') {
+        this.tmpVecB.copy(this.locomotion.rigGroup.position).sub(this.tmpVecA);
+        this.translateHeldDesktopObject(this.tmpVecB);
+      }
     }
 
     if (!presenting) {

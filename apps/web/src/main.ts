@@ -144,6 +144,22 @@ const stage = new ModularXRStage(canvas, {
     if (slotId === 'preset_empty') return createEmptyStageScene();
     return readSavedScenes().find((s) => s.id === slotId)?.scene ?? null;
   },
+  onRequestToggleAudio: async () => {
+    if (host.running) {
+      await host.stop();
+      audioBtn.textContent = '▶ PLAY GROOVE';
+      stage.clearTelemetry();
+      rmsReadout.textContent = '-INF DB';
+      for (let i = 0; i < 12; i++) {
+        vuLCells[i]!.classList.remove('on');
+        vuRCells[i]!.classList.remove('on');
+      }
+      return false;
+    }
+    await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
+    audioBtn.textContent = '■ STOP GROOVE';
+    return true;
+  },
   onRequestPanic: (sc) => {
     host.panic(sc);
   },
@@ -290,17 +306,26 @@ audioBtn.addEventListener('click', async () => {
   if (host.running) {
     await host.stop();
     audioBtn.textContent = '▶ PLAY GROOVE';
+    stage.setAudioPlayingState(false);
+    stage.clearTelemetry();
+    rmsReadout.textContent = '-INF DB';
+    for (let i = 0; i < 12; i++) {
+      vuLCells[i]!.classList.remove('on');
+      vuRCells[i]!.classList.remove('on');
+    }
   } else {
     await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
     audioBtn.textContent = '■ STOP GROOVE';
+    stage.setAudioPlayingState(true);
   }
 });
 
 xrBtn.addEventListener('click', async () => {
+  const mode = stage.getXrMode().toUpperCase();
   const ok = await stage.enterWebXR();
   statusReadout.textContent = ok
-    ? 'WEBXR IMMERSIVE-VR SESSION ACTIVE'
-    : 'WEBXR HEADSET NOT DETECTED (DESKTOP 3D ACTIVE)';
+    ? `WEBXR ${mode} SESSION ACTIVE`
+    : `WEBXR ${mode} NOT DETECTED (DESKTOP 3D ACTIVE)`;
 });
 
 undoBtn.addEventListener('click', () => {
@@ -492,7 +517,7 @@ compileFaustBtn.addEventListener('click', async () => {
 
 const telemetryFrame = createEmptyTelemetryFrame();
 function updateTelemetryHud(): void {
-  if (host.readTelemetry(telemetryFrame)) {
+  if (host.running && host.readTelemetry(telemetryFrame)) {
     const db =
       telemetryFrame.rmsL > 1e-4 ? 20 * Math.log10(telemetryFrame.rmsL) : -72;
     rmsReadout.textContent = `${db.toFixed(1)} DB`;

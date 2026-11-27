@@ -40,6 +40,8 @@
 - **Zero-G Space Locomotion (Vertical Ascent/Descent & 3D EVA Glide)**:
   - Because `1.75x` ergonomic XR racks and multi-tier synth towers span several meters vertically, performers navigate 3D space via **damped inertial Zero-G thrusters** (smooth ease-in/ease-out vertical ascent/descent and planar drift, plus *Lone Echo*-style one-handed `World-Grab` rail/air climbing) while keeping **horizon roll/pitch locked to World `+Y`** to prevent motion sickness.
   - Desktop: `WASD` + `E`/`Space` (Ascend) and `Q`/`C` (Descend) inertial flight; XR: thumbstick vertical thrust + grip pull-climb, paired with subtle ambient spatial dust motes and micro-haptic velocity feedback so vertical flight feels tactile and expressive.
+- **Planned XR Stage System Additions (Deferred)**:
+  - **VR Background / Environment Selector**: When `XR MODE: VR` is selected in `StageSystemMenu3D`, allow choosing from curated 3D studio/stage environments (deferred; planned only, not yet implemented).
 - **XR Controller-Scale Ergonomics & Minimum Clearance Standard** (calibrated to ~52mm-wide Quest 3 Touch Plus 6DoF controller heads):
   - **World Scale (`1.75x` Default XR Scale, User-Adjustable `1.0x ~ 2.5x`)**: Default XR `3U` row height = `225mm` (`0.225m`), `1 XR-HP` = `8.9mm`, with generous HP allocations (`8HP ~ 24HP` per module) rather than cramped physical density.
   - **Oversized Dials & Knobs (Zero Micro-Trimpots)**: Primary macro/cutoff/coarse dials `Ø 48mm ~ 56mm` (`28mm` tall); standard parameter knobs `Ø 34mm ~ 40mm` (`24mm` tall). Knobs `< 28mm` are strictly prohibited.

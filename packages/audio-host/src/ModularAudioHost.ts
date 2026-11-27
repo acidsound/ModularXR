@@ -368,6 +368,7 @@ export class ModularAudioHost {
   }
 
   readTelemetry(out: TelemetryFrame): boolean {
-    return this.telemReader ? this.telemReader.read(out) : false;
+    if (!this.running || !this.telemReader) return false;
+    return this.telemReader.read(out);
   }
 }

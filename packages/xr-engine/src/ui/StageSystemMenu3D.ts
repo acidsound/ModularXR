@@ -4,7 +4,9 @@ export type StageSystemAction =
   | 'save_scene'
   | 'open_load'
   | 'new_empty'
+  | 'toggle_groove'
   | 'panic'
+  | 'toggle_xr_mode'
   | 'share_stage'
   | 'broadcast_stage'
   | 'close'
@@ -25,15 +27,31 @@ interface MenuItemSpec {
   reserved?: boolean;
 }
 
-const MAIN_ITEMS: readonly MenuItemSpec[] = [
-  { id: 'save', action: 'save_scene', label: 'SAVE SCENE', badge: 'LOCAL / .MXR', accent: '#2ED573' },
-  { id: 'load', action: 'open_load', label: 'LOAD SCENE', badge: 'SLOTS / PRESETS', accent: '#38E8DF' },
-  { id: 'new', action: 'new_empty', label: 'NEW EMPTY SCENE', badge: 'CLEAR STAGE', accent: '#E2E8F0' },
-  { id: 'panic', action: 'panic', label: 'PANIC (RESET SIGNALS)', badge: 'ALL SOUND OFF', accent: '#FF4757' },
-  { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'PHASE 4', accent: '#64748B', reserved: true },
-  { id: 'broadcast', action: 'broadcast_stage', label: 'BROADCAST DIRECTOR', badge: 'PHASE 4', accent: '#64748B', reserved: true },
-  { id: 'close', action: 'close', label: 'CLOSE', accent: '#475569' }
-];
+function buildMainItems(audioPlaying: boolean, xrMode: 'vr' | 'mr'): MenuItemSpec[] {
+  return [
+    { id: 'save', action: 'save_scene', label: 'SAVE SCENE', badge: 'LOCAL / .MXR', accent: '#2ED573' },
+    { id: 'load', action: 'open_load', label: 'LOAD SCENE', badge: 'SLOTS / PRESETS', accent: '#38E8DF' },
+    { id: 'new', action: 'new_empty', label: 'NEW EMPTY SCENE', badge: 'CLEAR STAGE', accent: '#E2E8F0' },
+    {
+      id: 'groove',
+      action: 'toggle_groove',
+      label: audioPlaying ? 'STOP GROOVE' : 'PLAY GROOVE',
+      badge: audioPlaying ? 'AUDIO ON' : 'START AUDIO',
+      accent: audioPlaying ? '#FFA502' : '#2ED573'
+    },
+    { id: 'panic', action: 'panic', label: 'PANIC (RESET SIGNALS)', badge: 'ALL SOUND OFF', accent: '#FF4757' },
+    {
+      id: 'xr_mode',
+      action: 'toggle_xr_mode',
+      label: xrMode === 'vr' ? 'XR MODE: VR' : 'XR MODE: MR',
+      badge: xrMode === 'vr' ? 'OPAQUE STUDIO' : 'PASSTHROUGH',
+      accent: xrMode === 'vr' ? '#38E8DF' : '#2ED573'
+    },
+    { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'PHASE 4', accent: '#64748B', reserved: true },
+    { id: 'broadcast', action: 'broadcast_stage', label: 'BROADCAST DIRECTOR', badge: 'PHASE 4', accent: '#64748B', reserved: true },
+    { id: 'close', action: 'close', label: 'CLOSE', accent: '#475569' }
+  ];
+}
 
 function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
@@ -80,6 +98,8 @@ export class StageSystemMenu3D {
   private loadSlots: SavedSceneSlotSummary[] = [];
   private hoveredIdx = -1;
   private activeSpecs: MenuItemSpec[] = [];
+  private audioPlaying = false;
+  private xrMode: 'vr' | 'mr' = 'vr';
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -90,7 +110,7 @@ export class StageSystemMenu3D {
     this.group.renderOrder = 40;
 
     const backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.38, 0.44),
+      new THREE.PlaneGeometry(0.38, 0.52),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -100,7 +120,7 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    backPlate.position.set(0, -0.02, -0.003);
+    backPlate.position.set(0, -0.055, -0.003);
     backPlate.renderOrder = 40;
     this.group.add(backPlate);
 
@@ -124,14 +144,14 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    headerMesh.position.set(0, 0.165, 0.002);
+    headerMesh.position.set(0, 0.180, 0.002);
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
-    // Pre-allocate 7 reusable row meshes
-    for (let i = 0; i < 7; i++) {
+    // Pre-allocate 9 reusable row meshes
+    for (let i = 0; i < 9; i++) {
       const btn = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.34, 0.046),
+        new THREE.PlaneGeometry(0.34, 0.042),
         new THREE.MeshBasicMaterial({
           color: '#ffffff',
           transparent: true,
@@ -139,7 +159,7 @@ export class StageSystemMenu3D {
           depthWrite: false
         })
       );
-      btn.position.set(0, 0.112 - i * 0.052, 0.003);
+      btn.position.set(0, 0.128 - i * 0.047, 0.003);
       btn.renderOrder = 42;
       this.buttonMeshes.push(btn);
       this.group.add(btn);
@@ -189,9 +209,21 @@ export class StageSystemMenu3D {
     this.refreshButtons();
   }
 
+  setAudioPlaying(playing: boolean): void {
+    if (this.audioPlaying === playing) return;
+    this.audioPlaying = playing;
+    if (this.view === 'main') this.rebuildRows();
+  }
+
+  setXrMode(mode: 'vr' | 'mr'): void {
+    if (this.xrMode === mode) return;
+    this.xrMode = mode;
+    if (this.view === 'main') this.rebuildRows();
+  }
+
   private rebuildRows(): void {
     if (this.view === 'main') {
-      this.activeSpecs = [...MAIN_ITEMS];
+      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode);
     } else {
       this.activeSpecs = [
         ...this.loadSlots.map((s) => ({

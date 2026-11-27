@@ -1,0 +1,28 @@
+{
+  "name": "@modularxr/xr-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@modularxr/audio-host": "workspace:*",
+    "@modularxr/plugin-sdk": "workspace:*",
+    "@modularxr/scene-schema": "workspace:*",
+    "three": "^0.187.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/three": "^0.187.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.4"
+  }
+}

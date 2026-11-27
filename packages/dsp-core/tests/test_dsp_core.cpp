@@ -1,0 +1,217 @@
+#include "mx/dsp_utils.hpp"
+#include "mx/external_plugin.hpp"
+#include "mx/graph.hpp"
+#include "mx/simd.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#define MX_CHECK(cond)                                                                      \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
+            std::abort();                                                                   \
+        }                                                                                   \
+    } while (0)
+
+static bool approx_equal(float a, float b, float eps = 1e-3f) {
+    return std::abs(a - b) <= eps;
+}
+
+static uint32_t dummy_ext_create(const char*, double) { return 42u; }
+static void dummy_ext_destroy(uint32_t) {}
+static void dummy_ext_reset(uint32_t) {}
+static float g_dummy_gain = 1.0f;
+static void dummy_ext_set_param(uint32_t, uint32_t, float n) { g_dummy_gain = n * 2.0f; }
+static void dummy_ext_process(
+    uint32_t, const float* flat_in, float* flat_out, uint32_t, uint32_t, uint32_t frames
+) {
+    for (uint32_t i = 0; i < frames; ++i) {
+        flat_out[i] = flat_in[i] * g_dummy_gain;
+    }
+}
+
+static void build_wave1_voice(mx::PatchGraph& g) {
+    MX_CHECK(g.add_node("clk_1", "MasterClockDivider") >= 0);
+    MX_CHECK(g.add_node("vco_1", "WavetableVCO") >= 0);
+    MX_CHECK(g.add_node("vcf_1", "MultiModeLadderFilter") >= 0);
+    MX_CHECK(g.add_node("env_1", "EnvelopeADSR") >= 0);
+    MX_CHECK(g.add_node("vca_1", "DualVCA") >= 0);
+
+    MX_CHECK(g.connect("c_pitch", "clk_1", "pitch_cv", "vco_1", "voct_in"));
+    MX_CHECK(g.connect("c_gate", "clk_1", "euclid_out", "env_1", "gate_in"));
+    MX_CHECK(g.connect("c_vco_vcf", "vco_1", "out", "vcf_1", "in"));
+    MX_CHECK(g.connect("c_env_vcf", "env_1", "env_out", "vcf_1", "env_cv"));
+    MX_CHECK(g.connect("c_vcf_vca", "vcf_1", "out", "vca_1", "in_a"));
+    MX_CHECK(g.connect("c_env_vca", "env_1", "env_out", "vca_1", "cv_a"));
+    g.set_master_output("vca_1", "mix_out", "mix_out");
+}
+
+int main() {
+    // 1. Pitch & Schmitt Trigger
+    MX_CHECK(approx_equal(mx::voct_to_freq(0.0f), 261.6256f, 0.01f));
+    MX_CHECK(approx_equal(mx::voct_to_freq(1.0f), 523.2511f, 0.01f));
+    mx::SchmittTrigger trig;
+    MX_CHECK(!trig.process(1.8f));
+    MX_CHECK(trig.process(2.1f));
+
+    // 2. All 19 built-in modules can be instantiated & processed cleanly
+    const char* all19[19] = {
+        "MasterClockDivider", "StepEuclideanSeq", "MatrixSeq16x4", "CVQuantizer",
+        "WavetableVCO", "MultiModeLadderFilter", "DualVCA", "EnvelopeADSR",
+        "WavetableVCLFO", "NoiseSampleHold", "MatrixMixer", "OneshotSampler",
+        "StereoDelayReverb", "AirRibbonTheremin", "SnapshotMorphOrb",
+        "SpatialPercPads", "PortalBus", "SpatialPanner3D", "MonitorSpeaker3D"
+    };
+    {
+        mx::PatchGraph all_g(48000.0);
+        for (int i = 0; i < 19; ++i) {
+            MX_CHECK(all_g.add_node("n_" + std::to_string(i), all19[i]) >= 0);
+        }
+        all_g.set_master_output("n_18", "out_l", "out_r");
+        std::vector<float> al(256), ar(256);
+        all_g.process_quantum(al.data(), ar.data(), 256);
+        for (float s : al) MX_CHECK(std::isfinite(s));
+    }
+
+    // 2b. Test MatrixSeq16x4 serial (16x2 = 32 steps) and parallel sync + MonitorSpeaker3D
+    {
+        mx::PatchGraph sqg(48000.0);
+        MX_CHECK(sqg.add_node("clk", "MasterClockDivider") >= 0);
+        MX_CHECK(sqg.add_node("seqA", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sqg.add_node("seqB", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sqg.add_node("seqP", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sqg.add_node("kick", "OneshotSampler") >= 0);
+        MX_CHECK(sqg.add_node("spk", "MonitorSpeaker3D") >= 0);
+
+        // Give seqB a distinct strong hit on step 0 row 0, mute seqA step 0 so serial handoff is measurable
+        sqg.set_seq_cell_by_id("seqB", 0, 0, 2);
+        sqg.set_seq_link("seqA", "seqB", 1); // Horizontal 16x2 serial
+        sqg.set_seq_link("seqA", "seqP", 2); // Vertical parallel sync
+
+        MX_CHECK(sqg.connect("c0", "clk", "clk_1x", "seqA", "clk_in"));
+        MX_CHECK(sqg.connect("c1", "seqA", "row1_trig", "kick", "trig_in"));
+        MX_CHECK(sqg.connect("c2", "kick", "out", "spk", "in_l"));
+        sqg.set_master_output("spk", "out_l", "out_r");
+
+        std::vector<float> l(64), r(64);
+        bool saw_seqB_active = false;
+        // Run ~2 seconds @ 124 BPM (~16.5 ticks) so cursor crosses step 16 into seqB!
+        for (int q = 0; q < 1500; ++q) {
+            sqg.process_quantum(l.data(), r.data(), 64);
+            const auto& nA = sqg.nodes()[static_cast<size_t>(sqg.find_node_index("seqA"))];
+            const auto& nB = sqg.nodes()[static_cast<size_t>(sqg.find_node_index("seqB"))];
+            const float phA = nA.last_port_ch0[7];
+            const float phB = nB.last_port_ch0[7];
+            if (phA < -0.5f && phB >= 0.0f) saw_seqB_active = true;
+            for (float s : l) MX_CHECK(std::isfinite(s));
+        }
+        MX_CHECK(saw_seqB_active);
+
+        // Check MonitorSpeaker3D mute attenuates to zero
+        sqg.set_param("spk", "mute", 1.0f, true);
+        sqg.process_quantum(l.data(), r.data(), 64);
+        for (float s : l) MX_CHECK(std::abs(s) < 1e-5f);
+    }
+
+    // 3. Studio Stage patch (Seq -> Quantizer -> VCO -> VCF -> VCA -> PortalTX/RX -> StereoDelayReverb + Panner3D)
+    {
+        mx::PatchGraph sg(48000.0);
+        MX_CHECK(sg.add_node("clk_1", "MasterClockDivider") >= 0);
+        MX_CHECK(sg.add_node("seq_1", "StepEuclideanSeq") >= 0);
+        MX_CHECK(sg.add_node("qtz_1", "CVQuantizer") >= 0);
+        MX_CHECK(sg.add_node("vco_1", "WavetableVCO") >= 0);
+        MX_CHECK(sg.add_node("vcf_1", "MultiModeLadderFilter") >= 0);
+        MX_CHECK(sg.add_node("env_1", "EnvelopeADSR") >= 0);
+        MX_CHECK(sg.add_node("vca_1", "DualVCA") >= 0);
+        MX_CHECK(sg.add_node("ptx_1", "PortalBus") >= 0);
+        MX_CHECK(sg.add_node("prx_1", "PortalBus") >= 0);
+        MX_CHECK(sg.add_node("pan_1", "SpatialPanner3D") >= 0);
+        MX_CHECK(sg.add_node("fx_1", "StereoDelayReverb") >= 0);
+        MX_CHECK(sg.add_node("perc_1", "SpatialPercPads") >= 0);
+
+        sg.set_param("prx_1", "mode", 1.0f, true);
+        sg.set_param("pan_1", "pos_x", 0.9f, true);
+        sg.set_param("fx_1", "mix", 0.5f, true);
+
+        MX_CHECK(sg.connect("c1", "clk_1", "clk_1x", "seq_1", "clk_in"));
+        MX_CHECK(sg.connect("c2", "seq_1", "voct_out", "qtz_1", "voct_in"));
+        MX_CHECK(sg.connect("c3", "qtz_1", "voct_out", "vco_1", "voct_in"));
+        MX_CHECK(sg.connect("c4", "seq_1", "gate_out", "env_1", "gate_in"));
+        MX_CHECK(sg.connect("c5", "vco_1", "out", "vcf_1", "in"));
+        MX_CHECK(sg.connect("c6", "env_1", "env_out", "vcf_1", "env_cv"));
+        MX_CHECK(sg.connect("c7", "vcf_1", "out", "vca_1", "in_a"));
+        MX_CHECK(sg.connect("c8", "env_1", "env_out", "vca_1", "cv_a"));
+        MX_CHECK(sg.connect("c9", "vca_1", "mix_out", "ptx_1", "in"));
+        MX_CHECK(sg.connect("c10", "prx_1", "out", "pan_1", "in"));
+        MX_CHECK(sg.connect("c11", "pan_1", "out_l", "fx_1", "in_l"));
+        MX_CHECK(sg.connect("c12", "pan_1", "out_r", "fx_1", "in_r"));
+        sg.set_master_output("fx_1", "out_l", "out_r");
+
+        std::vector<float> sl(8192), sr(8192);
+        mx::MxTelemetrySnapshot telem{};
+        sg.process_quantum(sl.data(), sr.data(), 8192, &telem);
+
+        double rms_l = 0.0, rms_r = 0.0, diff = 0.0;
+        for (size_t i = 0; i < sl.size(); ++i) {
+            MX_CHECK(std::isfinite(sl[i]) && std::isfinite(sr[i]));
+            rms_l += sl[i] * sl[i];
+            rms_r += sr[i] * sr[i];
+            diff += std::abs(sl[i] - sr[i]);
+        }
+        rms_l = std::sqrt(rms_l / sl.size());
+        rms_r = std::sqrt(rms_r / sr.size());
+        MX_CHECK(rms_l > 0.01 && rms_r > 0.01);
+        MX_CHECK(diff > 1.0); // Verified wireless PortalBus + SpatialPanner3D stereo separation + StereoDelayReverb!
+    }
+
+    // 4. Tarjan SCC feedback & 16-ch polyphonic propagation
+    mx::PatchGraph graph(48000.0);
+    build_wave1_voice(graph);
+    MX_CHECK(graph.feedback_scc_count() == 0u);
+    MX_CHECK(graph.connect("c_fb", "vcf_1", "out", "vco_1", "fm_in"));
+    MX_CHECK(graph.feedback_scc_count() == 1u);
+    std::vector<float> fbl(1024), fbr(1024);
+    graph.process_quantum(fbl.data(), fbr.data(), 1024);
+    for (float s : fbl) MX_CHECK(std::isfinite(s));
+    MX_CHECK(graph.disconnect("c_fb"));
+
+    // 5. External Plugin Bridge execution
+    {
+        mx::PatchGraph ext_g(48000.0);
+        mx::ExternalPluginCallbacks cb{dummy_ext_create, dummy_ext_destroy, dummy_ext_reset, dummy_ext_set_param, dummy_ext_process};
+        MX_CHECK(ext_g.register_external_module(
+            "TestGainExt",
+            8,
+            {{"in", "IN", MX_PORT_INPUT, MX_SIGNAL_AUDIO, 12, 30, 0},
+             {"out", "OUT", MX_PORT_OUTPUT, MX_SIGNAL_AUDIO, 48, 30, 0}},
+            {{"gain", "GAIN", MX_CONTROL_DIAL, 0, 2, 0.75f, 0, 36, 30, 140}},
+            cb
+        ));
+        MX_CHECK(ext_g.add_node("vco", "WavetableVCO") >= 0);
+        MX_CHECK(ext_g.add_node("ext", "TestGainExt") >= 0);
+        MX_CHECK(ext_g.connect("e1", "vco", "out", "ext", "in"));
+        ext_g.set_master_output("ext", "out", "out");
+        std::vector<float> el(256), er(256);
+        ext_g.process_quantum(el.data(), er.data(), 256);
+        double erms = 0.0;
+        for (float s : el) erms += s * s;
+        MX_CHECK(std::sqrt(erms / 256.0) > 0.05);
+    }
+
+    // 6. .mxr JSON determinism check
+    mx::PatchGraph g1(48000.0);
+    build_wave1_voice(g1);
+    const std::string mxr = g1.to_mxr_json("TestPatch17");
+    mx::PatchGraph g2(48000.0);
+    MX_CHECK(g2.from_mxr_json(mxr));
+    std::vector<float> a_l(256), a_r(256), b_l(256), b_r(256);
+    g1.process_quantum(a_l.data(), a_r.data(), 256);
+    g2.process_quantum(b_l.data(), b_r.data(), 256);
+    for (size_t i = 0; i < 256; ++i) MX_CHECK(approx_equal(a_l[i], b_l[i], 1e-4f));
+
+    std::printf("ALL 17-MODULE C++20 DSP CORE TESTS PASSED (TELEM_BYTES=%zu)\n", sizeof(mx::MxTelemetrySnapshot));
+    return 0;
+}

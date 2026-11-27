@@ -1,0 +1,2584 @@
+import * as THREE from 'three';
+import type { MxPluginManifest } from '@modularxr/plugin-sdk';
+import {
+  STUDIO_PALETTE_5,
+  STUDIO_SURFACES,
+  createEmptyStageScene,
+  getModuleDescriptor,
+  type MxrCable,
+  type MxrModuleNode,
+  type MxrRack,
+  type MxrScene
+} from '@modularxr/scene-schema';
+import { KitAssetLoader, createSharedKitMaterials } from './assets/KitAssetLoader.js';
+import {
+  CableSystem3D,
+  type CableVisibilityMode,
+  type JackWorldBinding,
+  type PlugHitInfo
+} from './cables/CableSystem3D.js';
+import {
+  createZeroGSpaceDustMotes,
+  installStudioSoftboxEnvironment
+} from './environment/studioHdri.js';
+import { UndoRedoManager } from './history/UndoRedoManager.js';
+import {
+  ZeroGLocomotion,
+  type ZeroGInputState
+} from './locomotion/ZeroGLocomotion.js';
+import {
+  ModuleBuilder3D,
+  type InteractiveControl3D,
+  type SpatialInstrument3D
+} from './rack/ModuleBuilder3D.js';
+import {
+  HP_WIDTH_M,
+  ROW_HEIGHT_3U_M,
+  findNextOpenSlotOnRack,
+  propagateRackTransformToModules,
+  solveMagneticModulePlacement
+} from './rack/PlacementSolver.js';
+import { FocusAndValueHUD3D } from './ui/FocusAndTooltip3D.js';
+import { LeftHandPalette3D, type PaletteItemSpec } from './ui/LeftHandPalette3D.js';
+import {
+  ObjectContextMenu3D,
+  type ContextMenuAction,
+  type SelectedStageEntity
+} from './ui/ObjectContextMenu3D.js';
+import {
+  StageSystemMenu3D,
+  type SavedSceneSlotSummary
+} from './ui/StageSystemMenu3D.js';
+import { VirtualKeyboard3D } from './ui/VirtualKeyboard3D.js';
+
+export type CameraPresetId =
+  | 'stage'
+  | 'groove_seq'
+  | 'synth_rack'
+  | 'speakers'
+  | 'morph_orb'
+  | 'upper_rack'
+  | 'lower_rack'
+  | 'btn_vu_macro';
+
+export interface StageCallbacks {
+  onParamChange?: (nodeId: string, paramId: string, normalized: number) => void;
+  onSeqStepChange?: (nodeId: string, row: number, step: number, state: number) => void;
+  onSeqLinkChange?: (fromNode: string, toNode: string, mode: 0 | 1 | 2) => void;
+  onModuleSpawned?: (nodeId: string, typeId: string) => void;
+  onModuleRemoved?: (nodeId: string) => void;
+  onSceneRestored?: (scene: MxrScene) => void;
+  onRequestSaveScene?: (scene: MxrScene) => string;
+  onRequestListScenes?: () => SavedSceneSlotSummary[];
+  onRequestLoadScene?: (slotId: string) => MxrScene | null;
+  onRequestPanic?: (scene: MxrScene) => void;
+  onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+  onSelectionChange?: (selected: SelectedStageEntity | null) => void;
+  onSpatialPoseFrame?: (
+    listenerPos: [number, number, number],
+    listenerFwd: [number, number, number],
+    listenerUp: [number, number, number],
+    speakerLPos?: [number, number, number],
+    speakerRPos?: [number, number, number]
+  ) => void;
+  onCableConnect?: (cable: MxrCable) => void;
+  onCableDisconnect?: (cableId: string) => void;
+  onCableVisibilityChange?: (mode: CableVisibilityMode) => void;
+  onMorph3D?: (x: number, y: number, z: number) => void;
+  onStatusReadout?: (text: string) => void;
+  onSceneMutated?: () => void;
+}
+
+interface ActiveCableOperation {
+  mode: 'new_cable' | 'relocate_cable';
+  anchorJack: JackWorldBinding;
+  clickToClickLatched: boolean;
+  colorHex: string;
+  relocatingCable?: MxrCable;
+  relocatingMovingEnd?: 'from' | 'to';
+}
+
+const ROW_NAMES = ['KICK', 'SNARE', 'HAT', 'SYNTH'];
+const STEP_STATES = ['OFF', 'ON', 'ACCENT'];
+
+function buildRackHighlightGeometry(halfW: number, halfH: number, leg: number): THREE.BufferGeometry {
+  const lx = Math.min(leg, halfW * 0.45);
+  const ly = Math.min(leg, halfH * 0.45);
+  const pts: number[] = [
+    -halfW, halfH - ly, 0, -halfW, halfH, 0,
+    -halfW, halfH, 0, -halfW + lx, halfH, 0,
+    halfW - lx, halfH, 0, halfW, halfH, 0,
+    halfW, halfH, 0, halfW, halfH - ly, 0,
+    halfW, -halfH + ly, 0, halfW, -halfH, 0,
+    halfW, -halfH, 0, halfW - lx, -halfH, 0,
+    -halfW + lx, -halfH, 0, -halfW, -halfH, 0,
+    -halfW, -halfH, 0, -halfW, -halfH + ly, 0
+  ];
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  return geom;
+}
+
+export class ModularXRStage {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly camera: THREE.PerspectiveCamera;
+  readonly locomotion = new ZeroGLocomotion(new THREE.Vector3(0, 1.34, 0.52));
+  readonly kit = new KitAssetLoader();
+  readonly mats = createSharedKitMaterials();
+  readonly builder: ModuleBuilder3D;
+  readonly cables3D: CableSystem3D;
+  readonly focusHud = new FocusAndValueHUD3D();
+  readonly palette3D = new LeftHandPalette3D();
+  readonly contextMenu3D = new ObjectContextMenu3D();
+  readonly systemMenu3D = new StageSystemMenu3D();
+  readonly keyboard3D = new VirtualKeyboard3D();
+  readonly history = new UndoRedoManager(100);
+
+  private currentScene: MxrScene | null = null;
+  private customManifests = new Map<string, MxPluginManifest>();
+  private callbacks: StageCallbacks = {};
+  private envTex: THREE.Texture | null = null;
+  private updateMotes: ((t: number) => void) | null = null;
+  private animStart = performance.now();
+  private lastFrame = performance.now();
+
+  performLock = false;
+  paintMode = false;
+  grabMode = false;
+  activeSwatchHex: string = STUDIO_PALETTE_5[0].hex;
+
+  private selectedEntity: SelectedStageEntity | null = null;
+  private focusedRackId: string | null = null;
+  private activeCableOp: ActiveCableOperation | null = null;
+  private pendingPaletteCard: {
+    spec: PaletteItemSpec;
+    downX: number;
+    downY: number;
+    hitPoint: THREE.Vector3;
+  } | null = null;
+  private readonly selectedRackRing: THREE.LineSegments;
+  private lastRackRingKey = '';
+
+  private keysHeld = new Set<string>();
+  private uiAscendThrust = 0;
+  private camPresetLerping = false;
+  private camTargetPos = new THREE.Vector3(0, 1.34, 0.52);
+  private camTargetYaw = 0;
+  private camTargetPitch = -0.08;
+
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly ndc = new THREE.Vector2();
+  private dragMode: 'orbit' | 'control' | 'cable' | 'spatial' | 'move_module' | 'move_rack' | null = null;
+  private activeControl: InteractiveControl3D | null = null;
+  private activeSpatial: SpatialInstrument3D | null = null;
+  private movingModuleId: string | null = null;
+  private movingRackId: string | null = null;
+  private movePlane = new THREE.Plane();
+  private moveOffset = new THREE.Vector3();
+
+  private pointerDownX = 0;
+  private pointerDownY = 0;
+  private dragStartY = 0;
+  private dragStartX = 0;
+  private dragStartVal = 0;
+  private latestPortVoltages = new Float32Array(32 * 8);
+  private latestRmsL = 0;
+  private latestRmsR = 0;
+  private latestPeakL = 0;
+  private latestPeakR = 0;
+
+  private xrControllers: THREE.Group[] = [];
+  private xrGripInputSources: (XRInputSource | null)[] = [null, null];
+  private xrStickLatched = false;
+  private xrBtnLatched = { a: false, b: false, x: false, y: false };
+  private xrLocomotionGrab = false;
+  private xrMovingModuleId: string | null = null;
+  private xrMovingRackId: string | null = null;
+  private xrMoveDist = 0.65;
+
+  private readonly tmpCamPos = new THREE.Vector3();
+  private readonly tmpCamFwd = new THREE.Vector3();
+  private readonly tmpCamUp = new THREE.Vector3();
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpVecA = new THREE.Vector3();
+  private readonly tmpVecB = new THREE.Vector3();
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    callbacks: StageCallbacks = {}
+  ) {
+    this.callbacks = callbacks;
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.xr.enabled = true;
+
+    this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
+    this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
+
+    this.camera = new THREE.PerspectiveCamera(48, 1, 0.04, 40);
+    this.locomotion.setLookAngles(0, -0.08);
+    this.locomotion.rigGroup.add(this.camera);
+    this.scene.add(this.locomotion.rigGroup);
+
+    this.builder = new ModuleBuilder3D(this.kit, this.mats);
+    this.cables3D = new CableSystem3D(this.kit, this.mats.stainlessMachined);
+    this.selectedRackRing = new THREE.LineSegments(
+      buildRackHighlightGeometry(0.46, 0.13, 0.045),
+      new THREE.LineBasicMaterial({
+        color: STUDIO_PALETTE_5[0].hex,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false
+      })
+    );
+    this.selectedRackRing.renderOrder = 28;
+    this.selectedRackRing.visible = false;
+    this.scene.add(
+      this.builder.stageRoot,
+      this.cables3D.group,
+      this.selectedRackRing,
+      this.focusHud.group,
+      this.palette3D.group,
+      this.contextMenu3D.group,
+      this.systemMenu3D.group,
+      this.keyboard3D.group
+    );
+
+    this.setupLighting();
+    this.bindInputHandlers();
+    this.setupWebXRControllers();
+  }
+
+  private notifyHistory(): void {
+    this.callbacks.onHistoryChange?.(this.history.canUndo, this.history.canRedo);
+  }
+
+  private setSelectedEntity(entity: SelectedStageEntity | null): void {
+    this.selectedEntity = entity;
+    if (entity?.kind === 'rack') {
+      this.focusedRackId = entity.id;
+    } else if (entity) {
+      this.focusedRackId = null;
+    }
+    this.syncTargetRackUI();
+    this.callbacks.onSelectionChange?.(entity);
+  }
+
+  get currentSelection(): SelectedStageEntity | null {
+    return this.selectedEntity;
+  }
+
+  getActiveTargetRack(): MxrRack | null {
+    const racks = this.currentScene?.racks;
+    if (!racks || racks.length === 0) return null;
+    if (this.contextMenu3D.isOpen && this.contextMenu3D.currentTarget?.kind === 'rack') {
+      return racks.find((r) => r.id === this.contextMenu3D.currentTarget!.id) ?? null;
+    }
+    if (this.selectedEntity?.kind === 'rack') {
+      return racks.find((r) => r.id === this.selectedEntity!.id) ?? null;
+    }
+    if (this.focusedRackId) {
+      return racks.find((r) => r.id === this.focusedRackId) ?? null;
+    }
+    return null;
+  }
+
+  private syncTargetRackUI(): void {
+    const rack = this.getActiveTargetRack();
+    this.palette3D.setTargetRackLabel(rack?.title ?? null);
+    const rEntry = rack ? this.builder.movableRacks.get(rack.id) : undefined;
+    if (!rack || !rEntry) {
+      this.selectedRackRing.visible = false;
+      return;
+    }
+    const halfW = rack.hpWidth * HP_WIDTH_M * 0.5 + 0.022;
+    const halfH = ROW_HEIGHT_3U_M * 0.5 + 0.024;
+    const key = `${Math.round(halfW * 1000)}:${Math.round(halfH * 1000)}`;
+    if (key !== this.lastRackRingKey) {
+      this.lastRackRingKey = key;
+      this.selectedRackRing.geometry.dispose();
+      this.selectedRackRing.geometry = buildRackHighlightGeometry(halfW, halfH, 0.045);
+    }
+    rEntry.group.updateWorldMatrix(true, false);
+    rEntry.group.getWorldPosition(this.tmpVecA);
+    rEntry.group.getWorldQuaternion(this.tmpQuat);
+    this.selectedRackRing.position.copy(this.tmpVecA);
+    this.selectedRackRing.quaternion.copy(this.tmpQuat);
+    this.selectedRackRing.translateZ(0.018);
+    this.selectedRackRing.visible = true;
+  }
+
+  undo(): boolean {
+    this.cancelActiveCableOp();
+    const res = this.history.undo();
+    if (!res) {
+      this.callbacks.onStatusReadout?.('UNDO: NOTHING TO UNDO');
+      return false;
+    }
+    this.currentScene = res.scene;
+    this.loadScene(res.scene, false);
+    this.callbacks.onSceneRestored?.(res.scene);
+    this.notifyHistory();
+    this.callbacks.onStatusReadout?.(`UNDO: ${res.label}`);
+    return true;
+  }
+
+  redo(): boolean {
+    this.cancelActiveCableOp();
+    const res = this.history.redo();
+    if (!res) {
+      this.callbacks.onStatusReadout?.('REDO: NOTHING TO REDO');
+      return false;
+    }
+    this.currentScene = res.scene;
+    this.loadScene(res.scene, false);
+    this.callbacks.onSceneRestored?.(res.scene);
+    this.notifyHistory();
+    this.callbacks.onStatusReadout?.(`REDO: ${res.label}`);
+    return true;
+  }
+
+  private setupLighting(): void {
+    this.envTex = installStudioSoftboxEnvironment(this.renderer, this.scene);
+
+    const keyLight = new THREE.DirectionalLight('#f8fafc', 1.55);
+    keyLight.position.set(0.6, 2.6, 1.5);
+    const fillLight = new THREE.DirectionalLight('#d8e2ef', 0.65);
+    fillLight.position.set(-1.2, 1.8, -0.8);
+    const hemi = new THREE.HemisphereLight('#e2e8f0', '#141820', 0.45);
+    this.scene.add(keyLight, fillLight, hemi);
+
+    const grid = new THREE.GridHelper(8, 32, '#242c3a', '#151a23');
+    grid.position.y = 0.0;
+    this.scene.add(grid);
+
+    const motes = createZeroGSpaceDustMotes(120);
+    this.scene.add(motes.points);
+    this.updateMotes = motes.update;
+  }
+
+  private getHandedControllerIndex(hand: 'left' | 'right'): number {
+    for (let i = 0; i < this.xrGripInputSources.length; i++) {
+      if (this.xrGripInputSources[i]?.handedness === hand) return i;
+    }
+    return hand === 'left' ? 0 : 1;
+  }
+
+  private setupWebXRControllers(): void {
+    for (let i = 0; i < 2; i++) {
+      const ctrl = this.renderer.xr.getController(i);
+      const rayGeom = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, -1.8)
+      ]);
+      const rayLine = new THREE.Line(
+        rayGeom,
+        new THREE.LineBasicMaterial({
+          color: i === 0 ? STUDIO_PALETTE_5[0].hex : STUDIO_PALETTE_5[4].hex,
+          transparent: true,
+          opacity: 0.72
+        })
+      );
+      ctrl.add(rayLine);
+      this.locomotion.rigGroup.add(ctrl);
+      this.xrControllers.push(ctrl);
+
+      ctrl.addEventListener('connected', (ev) => {
+        this.xrGripInputSources[i] = (ev as unknown as { data: XRInputSource }).data ?? null;
+      });
+      ctrl.addEventListener('disconnected', () => {
+        this.xrGripInputSources[i] = null;
+      });
+
+      ctrl.addEventListener('squeezestart', () => {
+        const hand = this.xrGripInputSources[i]?.handedness ?? (i === 0 ? 'left' : 'right');
+        if (hand === 'left') {
+          const open = this.togglePalette();
+          this.callbacks.onStatusReadout?.(open ? 'LEFT-GRIP: PALETTE OPEN' : 'LEFT-GRIP: PALETTE CLOSED');
+          return;
+        }
+        this.aimRayFromController(ctrl);
+        if (this.beginXrRightGrip()) return;
+
+        this.xrLocomotionGrab = true;
+        ctrl.getWorldPosition(this.tmpVecA);
+        this.locomotion.beginWorldGrab(this.tmpVecA);
+      });
+
+      ctrl.addEventListener('squeezeend', () => {
+        const hand = this.xrGripInputSources[i]?.handedness ?? (i === 0 ? 'left' : 'right');
+        if (hand !== 'right') return;
+
+        if (this.activeCableOp?.mode === 'relocate_cable') {
+          this.aimRayFromController(ctrl);
+          this.finishCableOpRelease(true);
+          return;
+        }
+        if (this.xrMovingModuleId || this.xrMovingRackId) {
+          this.finishGrabDrop(this.xrMovingModuleId, this.xrMovingRackId);
+          this.xrMovingModuleId = null;
+          this.xrMovingRackId = null;
+        }
+        if (this.xrLocomotionGrab) {
+          this.xrLocomotionGrab = false;
+          this.locomotion.endWorldGrab();
+        }
+      });
+
+      ctrl.addEventListener('selectstart', () => {
+        this.aimRayFromController(ctrl);
+        this.triggerPrimaryHit(false);
+      });
+
+      ctrl.addEventListener('selectend', () => {
+        if (this.activeCableOp?.mode === 'new_cable' && !this.activeCableOp.clickToClickLatched) {
+          this.aimRayFromController(ctrl);
+          const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+          const target = this.findTargetJackFromRay(targetDir);
+          if (target && target !== this.activeCableOp.anchorJack) {
+            this.commitCableConnection(this.activeCableOp.anchorJack, target, this.activeCableOp.colorHex);
+            this.cancelActiveCableOp();
+          } else {
+            this.activeCableOp.clickToClickLatched = true;
+          }
+        }
+      });
+    }
+  }
+
+  private aimRayFromController(ctrl: THREE.Group): void {
+    ctrl.getWorldPosition(this.tmpVecA);
+    this.tmpVecB.set(0, 0, -1).applyQuaternion(ctrl.getWorldQuaternion(this.tmpQuat)).normalize();
+    this.raycaster.set(this.tmpVecA, this.tmpVecB);
+  }
+
+  private beginXrRightGrip(): boolean {
+    if (!this.currentScene) return false;
+
+    // 1. Grip on an existing plugged cable connector -> pull plug out to relocate or delete (Grip + X)
+    if (!this.performLock && this.tryBeginPlugRelocateFromRay()) {
+      return true;
+    }
+
+    // 2. Grip on a Hardware Palette card -> spawn in hand
+    if (this.palette3D.isOpen) {
+      const pHits = this.raycaster.intersectObjects(this.palette3D.cardMeshes, false);
+      const spec = pHits[0] ? this.palette3D.getItemByObject(pHits[0].object) : null;
+      if (spec && pHits[0]) {
+        this.xrMoveDist = Math.max(0.35, Math.min(1.1, pHits[0].distance));
+        if (spec.kind === 'rack') {
+          const rack = this.spawnRackInFront();
+          if (rack) {
+            this.history.beginTransaction(this.currentScene, `MOVE RACK ${rack.id}`);
+            this.xrMovingRackId = rack.id;
+          }
+        } else {
+          const mod = this.spawnModuleAt(spec, pHits[0].point);
+          if (mod) {
+            this.history.beginTransaction(this.currentScene, `MOVE ${mod.id}`);
+            this.detachModuleFromRack(mod.id);
+            this.xrMovingModuleId = mod.id;
+          }
+        }
+        return true;
+      }
+    }
+
+    // 3. Grip on a Rack ear handle
+    const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
+    if (rHits.length > 0) {
+      const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
+      if (rid) {
+        this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
+        this.xrMovingRackId = rid;
+        this.xrMoveDist = Math.max(0.3, Math.min(1.6, rHits[0]!.distance));
+        this.selectRackById(rid);
+        this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
+        return true;
+      }
+    }
+
+    // 4. Grip on a placed Module / Speaker / Spatial Instrument
+    const mHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
+    if (mHits.length > 0) {
+      const mid = String(mHits[0]!.object.userData.moduleGrabId ?? '');
+      if (mid) {
+        this.history.beginTransaction(this.currentScene, `MOVE ${mid}`);
+        this.detachModuleFromRack(mid);
+        this.xrMovingModuleId = mid;
+        this.xrMoveDist = Math.max(0.28, Math.min(1.5, mHits[0]!.distance));
+        this.selectModuleById(mid);
+        this.callbacks.onStatusReadout?.(`MOVING MODULE ${mid}`);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private tryBeginPlugRelocateFromRay(): boolean {
+    if (!this.currentScene) return false;
+
+    // Hit plugged connector directly
+    const plugHits = this.raycaster.intersectObjects(this.cables3D.plugHitMeshes, false);
+    let plugInfo = plugHits[0]?.object?.userData?.plugInfo as PlugHitInfo | undefined;
+
+    // Or hit an occupied socket
+    if (!plugInfo) {
+      const jHits = this.raycaster.intersectObjects(
+        this.builder.jacksList.map((j) => j.mesh),
+        false
+      );
+      const jKey = String(jHits[0]?.object?.userData?.jackKey ?? '');
+      if (jKey) {
+        for (let ci = this.currentScene.cables.length - 1; ci >= 0; ci--) {
+          const c = this.currentScene.cables[ci]!;
+          if (`${c.toNode}.${c.toPort}` === jKey) {
+            plugInfo = { cableId: c.id, end: 'to', jackKey: jKey };
+            break;
+          }
+          if (`${c.fromNode}.${c.fromPort}` === jKey) {
+            plugInfo = { cableId: c.id, end: 'from', jackKey: jKey };
+            break;
+          }
+        }
+      }
+    }
+
+    if (!plugInfo) return false;
+    const cable = this.currentScene.cables.find((c) => c.id === plugInfo!.cableId);
+    if (!cable) return false;
+
+    const anchorKey =
+      plugInfo.end === 'to'
+        ? `${cable.fromNode}.${cable.fromPort}`
+        : `${cable.toNode}.${cable.toPort}`;
+    const anchorJack = this.builder.jackMap.get(anchorKey);
+    if (!anchorJack) return false;
+
+    this.activeCableOp = {
+      mode: 'relocate_cable',
+      anchorJack,
+      clickToClickLatched: false,
+      colorHex: cable.color,
+      relocatingCable: cable,
+      relocatingMovingEnd: plugInfo.end
+    };
+    this.dragMode = 'cable';
+    this.cables3D.setSuppressedCableId(cable.id);
+    this.setSelectedEntity({
+      kind: 'cable',
+      id: cable.id,
+      label: `${cable.fromNode}.${cable.fromPort} -> ${cable.toNode}.${cable.toPort}`
+    });
+    this.refreshCandidateSocketGlows(null);
+    this.updateCableGhostFromRay();
+    this.callbacks.onStatusReadout?.(`HOLDING CABLE ${cable.id} (DROP ON GLOWING SOCKET · X/DEL TO REMOVE)`);
+    return true;
+  }
+
+  private findTargetJackFromRay(targetDir: 'input' | 'output'): JackWorldBinding | null {
+    const candidates = this.builder.jacksList.filter((j) => j.direction === targetDir);
+    const hits = this.raycaster.intersectObjects(
+      candidates.map((c) => c.mesh),
+      false
+    );
+    if (hits.length > 0) {
+      const key = String(hits[0]!.object.userData.jackKey ?? '');
+      const exact = this.builder.jackMap.get(key);
+      if (exact && exact.direction === targetDir) return exact;
+    }
+
+    // 26mm magnetic proximity snap cone around ray for effortless XR/desktop socket targeting
+    let best: JackWorldBinding | null = null;
+    let bestDist = 0.026;
+    const jp = new THREE.Vector3();
+    const jn = new THREE.Vector3();
+    const closestPt = new THREE.Vector3();
+    for (const cand of candidates) {
+      cand.getWorldTransform(jp, jn);
+      this.raycaster.ray.closestPointToPoint(jp, closestPt);
+      const d = closestPt.distanceTo(jp);
+      if (d < bestDist) {
+        bestDist = d;
+        best = cand;
+      }
+    }
+    return best;
+  }
+
+  private refreshCandidateSocketGlows(snappedTarget: JackWorldBinding | null): void {
+    if (!this.activeCableOp || !this.currentScene) {
+      for (const j of this.builder.jacksList) j.setCandidateHighlight('off');
+      return;
+    }
+    const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+    const skipId = this.activeCableOp.relocatingCable?.id;
+
+    for (const j of this.builder.jacksList) {
+      if (j.direction !== targetDir || j === this.activeCableOp.anchorJack) {
+        j.setCandidateHighlight('off');
+        continue;
+      }
+      if (j === snappedTarget) {
+        j.setCandidateHighlight('snapped');
+        continue;
+      }
+      if (targetDir === 'input') {
+        const occupied = this.currentScene.cables.some(
+          (c) => c.id !== skipId && c.toNode === j.nodeId && c.toPort === j.portId
+        );
+        j.setCandidateHighlight(occupied ? 'replace' : 'available');
+      } else {
+        j.setCandidateHighlight('available');
+      }
+    }
+  }
+
+  private updateCableGhostFromRay(): void {
+    if (!this.activeCableOp) return;
+    const p0 = new THREE.Vector3();
+    const n0 = new THREE.Vector3();
+    this.activeCableOp.anchorJack.getWorldTransform(p0, n0);
+
+    const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+    const snapped = this.findTargetJackFromRay(targetDir);
+    this.refreshCandidateSocketGlows(snapped);
+
+    if (snapped) {
+      const p1 = new THREE.Vector3();
+      const n1 = new THREE.Vector3();
+      snapped.getWorldTransform(p1, n1);
+      this.cables3D.updateGhostCable(p0, n0, p1, n1, this.activeCableOp.colorHex);
+    } else {
+      const camPos = this.camera.getWorldPosition(this.tmpCamPos);
+      const dist = Math.max(0.25, Math.min(1.4, p0.distanceTo(camPos)));
+      const end = new THREE.Vector3();
+      this.raycaster.ray.at(dist, end);
+      this.cables3D.updateGhostCable(p0, n0, end, null, this.activeCableOp.colorHex);
+    }
+  }
+
+  private cancelActiveCableOp(): void {
+    if (!this.activeCableOp) return;
+    this.activeCableOp = null;
+    this.cables3D.setSuppressedCableId(null);
+    this.cables3D.updateGhostCable(null, null, null);
+    this.refreshCandidateSocketGlows(null);
+    if (this.dragMode === 'cable') this.dragMode = null;
+  }
+
+  private deleteHeldCable(): boolean {
+    if (!this.currentScene || this.activeCableOp?.mode !== 'relocate_cable' || !this.activeCableOp.relocatingCable) {
+      return false;
+    }
+    const targetCable = this.activeCableOp.relocatingCable;
+    this.cancelActiveCableOp();
+    this.deleteCableById(targetCable.id);
+    return true;
+  }
+
+  private commitCableConnection(jackA: JackWorldBinding, jackB: JackWorldBinding, colorHex: string, replacingRelocated?: MxrCable): void {
+    if (!this.currentScene || jackA.direction === jackB.direction) return;
+    const outJack = jackA.direction === 'output' ? jackA : jackB;
+    const inJack = jackA.direction === 'input' ? jackA : jackB;
+
+    // Prevent exact duplicate wire between identical (out, in)
+    const duplicate = this.currentScene.cables.find(
+      (c) =>
+        c.id !== replacingRelocated?.id &&
+        c.fromNode === outJack.nodeId &&
+        c.fromPort === outJack.portId &&
+        c.toNode === inJack.nodeId &&
+        c.toPort === inJack.portId
+    );
+    if (duplicate && !replacingRelocated) {
+      this.callbacks.onStatusReadout?.('CABLE ALREADY CONNECTED');
+      return;
+    }
+
+    const removedIds: string[] = [];
+    let createdCable: MxrCable | null = null;
+
+    this.history.recordMutation(
+      this.currentScene,
+      `PATCH ${outJack.nodeId}.${outJack.portId} -> ${inJack.nodeId}.${inJack.portId}`,
+      () => {
+        if (replacingRelocated) {
+          this.currentScene!.cables = this.currentScene!.cables.filter((c) => c.id !== replacingRelocated.id);
+          removedIds.push(replacingRelocated.id);
+        }
+        // Per user rule A1: INPUT port holds at most 1 cable (auto-replace existing IN cable)
+        const priorIn = this.currentScene!.cables.filter(
+          (c) => c.toNode === inJack.nodeId && c.toPort === inJack.portId
+        );
+        for (const old of priorIn) {
+          removedIds.push(old.id);
+        }
+        if (priorIn.length > 0) {
+          this.currentScene!.cables = this.currentScene!.cables.filter(
+            (c) => !(c.toNode === inJack.nodeId && c.toPort === inJack.portId)
+          );
+        }
+
+        createdCable = {
+          id: `c_${Date.now().toString(36)}_${Math.floor(Math.random() * 99)}`,
+          fromNode: outJack.nodeId,
+          fromPort: outJack.portId,
+          toNode: inJack.nodeId,
+          toPort: inJack.portId,
+          polyChannels: 1,
+          color: colorHex
+        };
+        this.currentScene!.cables.push(createdCable);
+      }
+    );
+
+    for (const rid of removedIds) {
+      this.callbacks.onCableDisconnect?.(rid);
+    }
+    if (createdCable) {
+      this.callbacks.onCableConnect?.(createdCable);
+      const c: MxrCable = createdCable;
+      this.setSelectedEntity({
+        kind: 'cable',
+        id: c.id,
+        label: `${c.fromNode}.${c.fromPort} -> ${c.toNode}.${c.toPort}`
+      });
+    }
+    this.cables3D.setSuppressedCableId(null);
+    this.cables3D.syncCables(this.currentScene.cables, this.builder.jackMap, true);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    this.callbacks.onStatusReadout?.(
+      `PATCHED ${outJack.nodeId}.${outJack.portId} -> ${inJack.nodeId}.${inJack.portId}`
+    );
+  }
+
+  private finishCableOpRelease(isRelocateDrop: boolean): void {
+    if (!this.activeCableOp) return;
+    const op = this.activeCableOp;
+    const targetDir = op.anchorJack.direction === 'output' ? 'input' : 'output';
+    const target = this.findTargetJackFromRay(targetDir);
+
+    if (op.mode === 'relocate_cable') {
+      if (target && target !== op.anchorJack && op.relocatingCable) {
+        this.commitCableConnection(op.anchorJack, target, op.colorHex, op.relocatingCable);
+      } else {
+        // Per user rule A3: releasing a gripped plug in empty air safely snaps back to original socket
+        this.callbacks.onStatusReadout?.('CABLE RETURNED TO ORIGINAL SOCKET');
+      }
+      this.cancelActiveCableOp();
+      return;
+    }
+
+    if (target && target !== op.anchorJack) {
+      this.commitCableConnection(op.anchorJack, target, op.colorHex);
+      this.cancelActiveCableOp();
+      return;
+    }
+
+    if (!isRelocateDrop) {
+      this.cancelActiveCableOp();
+    }
+  }
+
+  deleteCableById(cableId: string): void {
+    if (!this.currentScene) return;
+    const exists = this.currentScene.cables.some((c) => c.id === cableId);
+    if (!exists) return;
+
+    this.history.recordMutation(this.currentScene, `REMOVE CABLE ${cableId}`, () => {
+      this.currentScene!.cables = this.currentScene!.cables.filter((c) => c.id !== cableId);
+    });
+    this.cables3D.syncCables(this.currentScene.cables, this.builder.jackMap);
+    this.callbacks.onCableDisconnect?.(cableId);
+    if (this.selectedEntity?.id === cableId) this.setSelectedEntity(null);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    this.callbacks.onStatusReadout?.(`DISCONNECTED CABLE ${cableId}`);
+  }
+
+  private selectModuleById(nodeId: string): void {
+    const mod = this.currentScene?.modules.find((m) => m.id === nodeId);
+    if (!mod) return;
+    const desc = getModuleDescriptor(mod.typeId);
+    this.setSelectedEntity({
+      kind: 'module',
+      id: mod.id,
+      label: mod.title ?? desc?.title ?? mod.id
+    });
+  }
+
+  private selectRackById(rackId: string): void {
+    const rack = this.currentScene?.racks?.find((r) => r.id === rackId);
+    if (!rack) return;
+    this.setSelectedEntity({
+      kind: 'rack',
+      id: rack.id,
+      label: rack.title
+    });
+  }
+
+  private resolveHoveredEntityFromRay(): SelectedStageEntity | null {
+    if (!this.currentScene) return null;
+
+    const plugHits = this.raycaster.intersectObjects(this.cables3D.plugHitMeshes, false);
+    const cid = (plugHits[0]?.object?.userData?.cableId as string | undefined) ??
+      (this.raycaster.intersectObjects(this.cables3D.group.children, true)[0]?.object?.userData?.cableId as string | undefined);
+    if (cid) {
+      const c = this.currentScene.cables.find((x) => x.id === cid);
+      if (c) return { kind: 'cable', id: c.id, label: `${c.fromNode}.${c.fromPort} -> ${c.toNode}.${c.toPort}` };
+    }
+
+    const ctrlHits = this.raycaster.intersectObjects(this.builder.controls.map((c) => c.hitMesh), false);
+    if (ctrlHits.length > 0) {
+      const ctrl = this.builder.controlsByKey.get(String(ctrlHits[0]!.object.userData.controlKey ?? ''));
+      if (ctrl) {
+        const mod = this.currentScene.modules.find((m) => m.id === ctrl.nodeId);
+        if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id };
+      }
+    }
+
+    const mHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
+    if (mHits.length > 0) {
+      const mid = String(mHits[0]!.object.userData.moduleGrabId ?? '');
+      const mod = this.currentScene.modules.find((m) => m.id === mid);
+      if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id };
+    }
+
+    const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
+    if (rHits.length > 0) {
+      const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
+      const rack = this.currentScene.racks?.find((r) => r.id === rid);
+      if (rack) return { kind: 'rack', id: rack.id, label: rack.title };
+    }
+
+    const rBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
+    if (rBodyHits.length > 0) {
+      const rid = String(rBodyHits[0]!.object.userData.rackBodyId ?? '');
+      const rack = this.currentScene.racks?.find((r) => r.id === rid);
+      if (rack) return { kind: 'rack', id: rack.id, label: rack.title };
+    }
+
+    return null;
+  }
+
+  triggerPanic(): void {
+    if (!this.currentScene) return;
+    this.cancelActiveCableOp();
+    this.callbacks.onRequestPanic?.(this.currentScene);
+    this.callbacks.onStatusReadout?.('PANIC: ALL SIGNALS & BUFFERS RESET');
+  }
+
+  createNewEmptyScene(): void {
+    if (!this.currentScene) return;
+    this.cancelActiveCableOp();
+    const empty = createEmptyStageScene();
+    this.history.recordMutation(this.currentScene, 'NEW EMPTY SCENE', () => {
+      Object.assign(this.currentScene!, empty);
+    });
+    this.focusedRackId = null;
+    this.setSelectedEntity(null);
+    this.loadScene(this.currentScene, false);
+    this.callbacks.onSceneRestored?.(this.currentScene);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    this.callbacks.onStatusReadout?.('NEW EMPTY SCENE READY');
+  }
+
+  toggleContextMenu(explicitEntity?: SelectedStageEntity): boolean {
+    if (this.keyboard3D.isOpen) {
+      this.keyboard3D.close();
+    }
+    if (this.contextMenu3D.isOpen && !explicitEntity) {
+      this.contextMenu3D.close();
+      this.syncTargetRackUI();
+      return false;
+    }
+    if (this.systemMenu3D.isOpen && !explicitEntity) {
+      this.systemMenu3D.close();
+      return false;
+    }
+
+    const target = explicitEntity ?? this.resolveHoveredEntityFromRay();
+    if (!target) {
+      // No hovered/targeted object -> open Stage System Menu (Save, Load, New Empty, Panic, Share/Broadcast)
+      this.contextMenu3D.close();
+      this.systemMenu3D.openMain();
+      this.positionOverlayBillboard(this.systemMenu3D.group, 0.0, 0.02, -0.64);
+      this.callbacks.onStatusReadout?.('STAGE SYSTEM MENU OPEN');
+      return true;
+    }
+
+    this.systemMenu3D.close();
+    this.setSelectedEntity(target);
+    this.contextMenu3D.openFor(target);
+    this.positionOverlayBillboard(this.contextMenu3D.group, 0.0, 0.02, -0.62);
+    this.callbacks.onStatusReadout?.(`MENU: ${target.label}`);
+    return true;
+  }
+
+  private positionOverlayBillboard(group: THREE.Group, ox: number, oy: number, oz: number): void {
+    this.camera.updateMatrixWorld(true);
+    const pos = new THREE.Vector3(ox, oy, oz).applyMatrix4(this.camera.matrixWorld);
+    group.position.copy(pos);
+    group.quaternion.copy(this.camera.quaternion);
+  }
+
+  private executeContextMenuAction(action: ContextMenuAction): void {
+    const target = this.contextMenu3D.currentTarget;
+    this.contextMenu3D.close();
+    if (!target || !this.currentScene || action === 'close') return;
+
+    if (action === 'rename') {
+      if (target.kind === 'cable') return;
+      this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
+      this.keyboard3D.open(
+        `RENAME ${target.kind.toUpperCase()} (${target.id})`,
+        target.label,
+        (newName) => {
+          if (!this.currentScene) return;
+          this.history.recordMutation(this.currentScene, `RENAME ${target.id} -> ${newName}`, () => {
+            if (target.kind === 'rack') {
+              const rack = this.currentScene!.racks?.find((r) => r.id === target.id);
+              if (rack) rack.title = newName;
+            } else if (target.kind === 'module') {
+              const mod = this.currentScene!.modules.find((m) => m.id === target.id);
+              if (mod) mod.title = newName;
+            }
+          });
+          this.loadScene(this.currentScene, false);
+          this.setSelectedEntity({ ...target, label: newName });
+          this.notifyHistory();
+          this.callbacks.onSceneMutated?.();
+          this.callbacks.onStatusReadout?.(`RENAMED TO "${newName}"`);
+        }
+      );
+      return;
+    }
+
+    if (action === 'duplicate') {
+      if (target.kind === 'module') {
+        const src = this.currentScene.modules.find((m) => m.id === target.id);
+        if (!src) return;
+        const newId = `${src.typeId.slice(0, 4).toLowerCase()}_${Date.now().toString(36).slice(-3)}`;
+        const cloned: MxrModuleNode = JSON.parse(JSON.stringify(src)) as MxrModuleNode;
+        cloned.id = newId;
+        delete cloned.seqSerialNextId;
+        delete cloned.seqParallelSyncId;
+        const desiredPos: [number, number, number] = [src.position[0] + 0.18, src.position[1], src.position[2]];
+        if (cloned.rackId && typeof cloned.slotX === 'number') {
+          cloned.slotX += 0.16;
+        }
+        this.history.recordMutation(this.currentScene, `DUPLICATE ${src.id}`, () => {
+          const snap = solveMagneticModulePlacement(
+            this.currentScene!,
+            cloned,
+            desiredPos,
+            cloned.rotation ?? [0, 0, 0]
+          );
+          cloned.rackId = snap.rackId;
+          cloned.slotX = snap.slotX;
+          cloned.position = snap.worldPosition;
+          cloned.rotation = snap.worldRotation;
+          this.currentScene!.modules.push(cloned);
+        });
+        this.callbacks.onModuleSpawned?.(newId, cloned.typeId);
+        this.loadScene(this.currentScene, false);
+        this.selectModuleById(newId);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+        this.callbacks.onStatusReadout?.(`DUPLICATED MODULE -> ${newId}`);
+      } else if (target.kind === 'rack') {
+        const srcRack = this.currentScene.racks?.find((r) => r.id === target.id);
+        if (!srcRack) return;
+        const newRackId = `rack_${Date.now().toString(36).slice(-3)}`;
+        const spawnedMods: Array<{ id: string; typeId: string }> = [];
+        this.history.recordMutation(this.currentScene, `DUPLICATE RACK ${srcRack.id}`, () => {
+          const clonedRack: MxrRack = {
+            id: newRackId,
+            title: `${srcRack.title} COPY`,
+            hpWidth: srcRack.hpWidth,
+            position: [srcRack.position[0], srcRack.position[1] + 0.30, srcRack.position[2]],
+            rotation: [...srcRack.rotation]
+          };
+          this.currentScene!.racks = [...(this.currentScene!.racks ?? []), clonedRack];
+          const childMods = this.currentScene!.modules.filter((m) => m.rackId === srcRack.id);
+          for (const cm of childMods) {
+            const copyMod = JSON.parse(JSON.stringify(cm)) as MxrModuleNode;
+            copyMod.id = `${cm.typeId.slice(0, 4).toLowerCase()}_${Math.floor(Math.random() * 900 + 100)}`;
+            copyMod.rackId = newRackId;
+            delete copyMod.seqSerialNextId;
+            delete copyMod.seqParallelSyncId;
+            this.currentScene!.modules.push(copyMod);
+            spawnedMods.push({ id: copyMod.id, typeId: copyMod.typeId });
+          }
+          propagateRackTransformToModules(this.currentScene!, clonedRack);
+        });
+        for (const sm of spawnedMods) this.callbacks.onModuleSpawned?.(sm.id, sm.typeId);
+        this.loadScene(this.currentScene, false);
+        this.selectRackById(newRackId);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+        this.callbacks.onStatusReadout?.(`DUPLICATED RACK -> ${newRackId}`);
+      }
+      return;
+    }
+
+    if (action === 'delete') {
+      if (target.kind === 'cable') {
+        this.deleteCableById(target.id);
+        return;
+      }
+      if (target.kind === 'module') {
+        const removedCables: string[] = [];
+        this.history.recordMutation(this.currentScene, `DELETE ${target.id}`, () => {
+          for (const c of this.currentScene!.cables) {
+            if (c.fromNode === target.id || c.toNode === target.id) removedCables.push(c.id);
+          }
+          this.currentScene!.cables = this.currentScene!.cables.filter(
+            (c) => c.fromNode !== target.id && c.toNode !== target.id
+          );
+          this.currentScene!.modules = this.currentScene!.modules.filter((m) => m.id !== target.id);
+        });
+        for (const cid of removedCables) this.callbacks.onCableDisconnect?.(cid);
+        this.callbacks.onModuleRemoved?.(target.id);
+        this.setSelectedEntity(null);
+        this.loadScene(this.currentScene, false);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+        this.callbacks.onStatusReadout?.(`DELETED MODULE ${target.id}`);
+        return;
+      }
+      if (target.kind === 'rack') {
+        const removedMods: string[] = [];
+        const removedCables: string[] = [];
+        this.history.recordMutation(this.currentScene, `DELETE RACK ${target.id}`, () => {
+          for (const m of this.currentScene!.modules) {
+            if (m.rackId === target.id) removedMods.push(m.id);
+          }
+          const modSet = new Set(removedMods);
+          for (const c of this.currentScene!.cables) {
+            if (modSet.has(c.fromNode) || modSet.has(c.toNode)) removedCables.push(c.id);
+          }
+          this.currentScene!.cables = this.currentScene!.cables.filter(
+            (c) => !modSet.has(c.fromNode) && !modSet.has(c.toNode)
+          );
+          this.currentScene!.modules = this.currentScene!.modules.filter((m) => !modSet.has(m.id));
+          this.currentScene!.racks = (this.currentScene!.racks ?? []).filter((r) => r.id !== target.id);
+        });
+        for (const cid of removedCables) this.callbacks.onCableDisconnect?.(cid);
+        for (const mid of removedMods) this.callbacks.onModuleRemoved?.(mid);
+        this.focusedRackId = null;
+        this.setSelectedEntity(null);
+        this.loadScene(this.currentScene, false);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+        this.callbacks.onStatusReadout?.(`DELETED RACK ${target.id}`);
+      }
+    }
+    this.syncTargetRackUI();
+  }
+
+  togglePalette(open?: boolean): boolean {
+    const next = this.palette3D.toggle(open);
+    if (next && !this.renderer.xr.isPresenting) {
+      this.positionOverlayBillboard(this.palette3D.group, -0.28, -0.02, -0.72);
+    }
+    return next;
+  }
+
+  cycleCableVisibility(): CableVisibilityMode {
+    const mode = this.cables3D.cycleVisibilityMode();
+    const label =
+      mode === 'solid'
+        ? 'CABLES: SOLID'
+        : mode === 'ghost'
+          ? 'CABLES: TRANSLUCENT (14%)'
+          : 'CABLES: PLUGS ONLY';
+    this.callbacks.onCableVisibilityChange?.(mode);
+    this.callbacks.onStatusReadout?.(label);
+    return mode;
+  }
+
+  spawnRackInFront(): MxrRack | null {
+    if (!this.currentScene) return null;
+    const id = `rack_${Date.now().toString(36).slice(-3)}`;
+    this.camera.getWorldDirection(this.tmpCamFwd);
+    const camPos = this.camera.getWorldPosition(this.tmpCamPos);
+    const spawnPos: [number, number, number] = [
+      camPos.x + this.tmpCamFwd.x * 0.72,
+      Math.max(1.08, camPos.y - 0.14),
+      camPos.z + this.tmpCamFwd.z * 0.72
+    ];
+    const rack: MxrRack = {
+      id,
+      title: `AUX RACK ${((this.currentScene.racks?.length ?? 0) + 1)}`,
+      hpWidth: 120,
+      position: spawnPos,
+      rotation: [-0.22, this.locomotion.yaw, 0]
+    };
+    this.history.recordMutation(this.currentScene, `ADD RACK ${id}`, () => {
+      this.currentScene!.racks = [...(this.currentScene!.racks ?? []), rack];
+    });
+    this.loadScene(this.currentScene, false);
+    this.selectRackById(id);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    this.callbacks.onStatusReadout?.(`SPAWNED MOVABLE 7U RACK (${id})`);
+    return rack;
+  }
+
+  private handlePaletteCardSingleClick(spec: PaletteItemSpec): void {
+    const targetRack = this.getActiveTargetRack();
+    if (this.contextMenu3D.isOpen) {
+      this.contextMenu3D.close();
+    }
+
+    if (spec.kind === 'rack') {
+      this.spawnRackInFront();
+      return;
+    }
+
+    if (!this.currentScene) return;
+    const desc = getModuleDescriptor(spec.typeId);
+    if (!desc) return;
+
+    const id = `${desc.typeId.slice(0, 4).toLowerCase()}_${Date.now().toString(36).slice(-3)}`;
+    const params: Record<string, number> = {};
+    for (const p of desc.params) params[p.id] = p.defaultNorm;
+
+    const mod: MxrModuleNode = {
+      id,
+      typeId: desc.typeId,
+      panelFinish: desc.panelFinish,
+      accentColor: spec.accentHex || this.activeSwatchHex,
+      rackId: null,
+      position: [0, 1.32, -0.35],
+      rotation: [0, 0, 0],
+      params
+    };
+
+    const isRackable = !desc.isSpatial && desc.hp > 0 && desc.typeId !== 'MonitorSpeaker3D';
+    let mountedOnRack: MxrRack | null = null;
+    let rackWasFull = false;
+
+    if (targetRack && isRackable) {
+      const slot = findNextOpenSlotOnRack(this.currentScene, targetRack, mod);
+      if (slot) {
+        let seqLinkToApply: { fromNode: string; toNode: string; mode: 0 | 1 | 2 } | undefined;
+        this.history.recordMutation(this.currentScene, `ADD ${desc.title} -> ${targetRack.title}`, () => {
+          mod.rackId = targetRack.id;
+          mod.slotX = slot.slotX;
+          mod.position = slot.worldPosition;
+          mod.rotation = slot.worldRotation;
+          this.currentScene!.modules.push(mod);
+          if (slot.seqLink) {
+            seqLinkToApply = slot.seqLink;
+            if (slot.seqLink.mode === 1) {
+              const f = this.currentScene!.modules.find((m) => m.id === slot.seqLink!.fromNode);
+              if (f) f.seqSerialNextId = slot.seqLink.toNode;
+            } else if (slot.seqLink.mode === 2) {
+              mod.seqParallelSyncId = slot.seqLink.fromNode;
+            }
+          }
+        });
+        mountedOnRack = targetRack;
+        this.callbacks.onModuleSpawned?.(id, desc.typeId);
+        if (seqLinkToApply) {
+          this.callbacks.onSeqLinkChange?.(seqLinkToApply.fromNode, seqLinkToApply.toNode, seqLinkToApply.mode);
+        }
+        this.loadScene(this.currentScene, false);
+        this.focusedRackId = targetRack.id;
+        this.selectRackById(targetRack.id);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+        this.callbacks.onStatusReadout?.(`ADDED ${desc.title} TO ${targetRack.title}`);
+        return;
+      }
+      rackWasFull = true;
+    }
+
+    if (!mountedOnRack) {
+      this.camera.getWorldDirection(this.tmpCamFwd);
+      const camPos = this.camera.getWorldPosition(this.tmpCamPos);
+      const freePt = new THREE.Vector3(
+        camPos.x + this.tmpCamFwd.x * 0.68,
+        Math.max(1.08, camPos.y - 0.08 + this.tmpCamFwd.y * 0.35),
+        camPos.z + this.tmpCamFwd.z * 0.68
+      );
+      mod.position = [freePt.x, freePt.y, freePt.z];
+      this.history.recordMutation(this.currentScene, `ADD ${desc.title}`, () => {
+        this.currentScene!.modules.push(mod);
+      });
+      this.callbacks.onModuleSpawned?.(id, desc.typeId);
+      this.loadScene(this.currentScene, false);
+      if (rackWasFull && targetRack) {
+        this.focusedRackId = targetRack.id;
+        this.selectRackById(targetRack.id);
+        this.callbacks.onStatusReadout?.(`${targetRack.title} FULL — PLACED ${desc.title} IN FRONT`);
+      } else {
+        this.selectModuleById(id);
+        this.callbacks.onStatusReadout?.(`SPAWNED ${desc.title} (${id})`);
+      }
+      this.notifyHistory();
+      this.callbacks.onSceneMutated?.();
+    }
+  }
+
+  private spawnModuleAt(spec: PaletteItemSpec, worldPt: THREE.Vector3): MxrModuleNode | null {
+    if (!this.currentScene) return null;
+    const desc = getModuleDescriptor(spec.typeId);
+    if (!desc) return null;
+
+    const id = `${desc.typeId.slice(0, 4).toLowerCase()}_${Date.now().toString(36).slice(-3)}`;
+    const params: Record<string, number> = {};
+    for (const p of desc.params) params[p.id] = p.defaultNorm;
+
+    const mod: MxrModuleNode = {
+      id,
+      typeId: desc.typeId,
+      panelFinish: desc.panelFinish,
+      accentColor: spec.accentHex || this.activeSwatchHex,
+      rackId: null,
+      position: [worldPt.x, Math.max(0.85, worldPt.y), worldPt.z],
+      rotation: [0, 0, 0],
+      params
+    };
+
+    let seqLinkToApply: { fromNode: string; toNode: string; mode: 0 | 1 | 2 } | undefined;
+    this.history.recordMutation(this.currentScene, `ADD ${desc.title}`, () => {
+      const snap = solveMagneticModulePlacement(this.currentScene!, mod, mod.position, [0, 0, 0]);
+      mod.rackId = snap.rackId;
+      mod.slotX = snap.slotX;
+      mod.position = snap.worldPosition;
+      mod.rotation = snap.worldRotation;
+      this.currentScene!.modules.push(mod);
+      if (snap.seqLink) {
+        seqLinkToApply = snap.seqLink;
+        if (snap.seqLink.mode === 1) {
+          const f = this.currentScene!.modules.find((m) => m.id === snap.seqLink!.fromNode);
+          if (f) f.seqSerialNextId = snap.seqLink.toNode;
+        } else if (snap.seqLink.mode === 2) {
+          mod.seqParallelSyncId = snap.seqLink.fromNode;
+        }
+      }
+    });
+
+    this.callbacks.onModuleSpawned?.(id, desc.typeId);
+    if (seqLinkToApply) {
+      this.callbacks.onSeqLinkChange?.(seqLinkToApply.fromNode, seqLinkToApply.toNode, seqLinkToApply.mode);
+    }
+    this.loadScene(this.currentScene, false);
+    this.selectModuleById(id);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    this.callbacks.onStatusReadout?.(`SPAWNED ${desc.title} (${id})`);
+    return mod;
+  }
+
+  private detachModuleFromRack(nodeId: string): void {
+    if (!this.currentScene) return;
+    const mod = this.currentScene.modules.find((m) => m.id === nodeId);
+    const mv = this.builder.movableModules.get(nodeId);
+    if (!mod || !mv) return;
+    if (mod.rackId) {
+      mv.root.updateWorldMatrix(true, false);
+      const wp = new THREE.Vector3();
+      const wq = new THREE.Quaternion();
+      const we = new THREE.Euler();
+      mv.root.getWorldPosition(wp);
+      mv.root.getWorldQuaternion(wq);
+      we.setFromQuaternion(wq, 'XYZ');
+      mod.rackId = null;
+      mod.position = [wp.x, wp.y, wp.z];
+      mod.rotation = [we.x, we.y, we.z];
+      this.builder.stageRoot.attach(mv.root);
+      mv.root.position.copy(wp);
+      mv.root.rotation.copy(we);
+    }
+  }
+
+  private finishGrabDrop(moduleId: string | null, rackId: string | null): void {
+    if (!this.currentScene) return;
+    if (moduleId) {
+      const mod = this.currentScene.modules.find((m) => m.id === moduleId);
+      if (mod) {
+        const snap = solveMagneticModulePlacement(
+          this.currentScene,
+          mod,
+          mod.position,
+          mod.rotation ?? [0, 0, 0]
+        );
+        mod.rackId = snap.rackId;
+        mod.slotX = snap.slotX;
+        mod.position = snap.worldPosition;
+        mod.rotation = snap.worldRotation;
+        if (snap.seqLink) {
+          this.applySeqLink(snap.seqLink.fromNode, snap.seqLink.toNode, snap.seqLink.mode);
+          this.callbacks.onStatusReadout?.(
+            snap.seqLink.mode === 1
+              ? `MAGNETIC SNAP: SERIAL 16XN (${snap.seqLink.fromNode} -> ${snap.seqLink.toNode})`
+              : `MAGNETIC SNAP: PARALLEL SYNC (${snap.seqLink.fromNode} || ${snap.seqLink.toNode})`
+          );
+        } else if (snap.rackId) {
+          this.callbacks.onStatusReadout?.(`DOCKED ${mod.id} INTO ${snap.rackId}`);
+        }
+        this.history.commitTransaction(this.currentScene);
+        this.notifyHistory();
+        this.loadScene(this.currentScene, false);
+        this.callbacks.onSceneMutated?.();
+      }
+    } else if (rackId) {
+      const rack = this.currentScene.racks?.find((r) => r.id === rackId);
+      if (rack) {
+        propagateRackTransformToModules(this.currentScene, rack);
+        this.cables3D.refreshTransforms(this.builder.jackMap);
+        this.syncTargetRackUI();
+        this.history.commitTransaction(this.currentScene);
+        this.notifyHistory();
+        this.callbacks.onSceneMutated?.();
+      }
+    }
+  }
+
+  private applySeqLink(fromNode: string, toNode: string, mode: 0 | 1 | 2): void {
+    if (!this.currentScene) return;
+    const fromMod = this.currentScene.modules.find((m) => m.id === fromNode);
+    const toMod = this.currentScene.modules.find((m) => m.id === toNode);
+    if (fromMod && toMod) {
+      if (mode === 1) {
+        fromMod.seqSerialNextId = toNode;
+      } else if (mode === 2) {
+        toMod.seqParallelSyncId = fromNode;
+      }
+    }
+    this.callbacks.onSeqLinkChange?.(fromNode, toNode, mode);
+  }
+
+  async init(assetBaseUrl = '/assets/kit'): Promise<void> {
+    await this.kit.preloadAll(assetBaseUrl);
+    this.resize();
+    window.addEventListener('resize', this.resize);
+    this.renderer.setAnimationLoop(this.tick);
+  }
+
+  private readonly resize = (): void => {
+    const parent = this.canvas.parentElement;
+    const w = parent ? parent.clientWidth : window.innerWidth;
+    const h = parent ? parent.clientHeight : window.innerHeight;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = Math.max(0.1, w / Math.max(1, h));
+    this.camera.updateProjectionMatrix();
+  };
+
+  registerCustomManifest(manifest: MxPluginManifest): void {
+    this.customManifests.set(manifest.moduleTypeId, manifest);
+  }
+
+  loadScene(mxrScene: MxrScene, resetHistory = false): void {
+    this.currentScene = mxrScene;
+    if (resetHistory) {
+      this.history.clear();
+      this.notifyHistory();
+    }
+    this.builder.rebuildScene(mxrScene, this.customManifests);
+    this.cables3D.syncCables(mxrScene.cables, this.builder.jackMap, true);
+    this.syncControlsFromScene();
+    this.syncTargetRackUI();
+  }
+
+  syncControlsFromScene(): void {
+    if (!this.currentScene) return;
+    for (const ctrl of this.builder.controls) {
+      const mod = this.currentScene.modules.find((m) => m.id === ctrl.nodeId);
+      const val = mod?.params[ctrl.paramId];
+      if (typeof val === 'number') {
+        ctrl.value = val;
+        ctrl.updateVisual(val);
+      }
+    }
+  }
+
+  pushTelemetry(
+    rmsL: number,
+    rmsR: number,
+    peakL: number,
+    peakR: number,
+    portVoltages: Float32Array
+  ): void {
+    this.latestRmsL = rmsL;
+    this.latestRmsR = rmsR;
+    this.latestPeakL = peakL;
+    this.latestPeakR = peakR;
+    this.latestPortVoltages.set(portVoltages.subarray(0, Math.min(portVoltages.length, this.latestPortVoltages.length)));
+  }
+
+  setCameraPreset(preset: CameraPresetId): void {
+    this.camPresetLerping = true;
+    switch (preset) {
+      case 'groove_seq':
+      case 'lower_rack':
+        this.camTargetPos.set(-0.12, 1.32, 0.16);
+        this.camTargetYaw = 0;
+        this.camTargetPitch = -0.36;
+        break;
+      case 'synth_rack':
+      case 'upper_rack':
+        this.camTargetPos.set(0.0, 1.46, 0.14);
+        this.camTargetYaw = 0;
+        this.camTargetPitch = -0.06;
+        break;
+      case 'speakers':
+      case 'btn_vu_macro':
+        this.camTargetPos.set(0.0, 1.40, 0.68);
+        this.camTargetYaw = 0;
+        this.camTargetPitch = -0.04;
+        break;
+      case 'morph_orb':
+        this.camTargetPos.set(0.62, 1.30, 0.46);
+        this.camTargetYaw = -0.35;
+        this.camTargetPitch = -0.10;
+        break;
+      default:
+        this.camTargetPos.set(0, 1.34, 0.52);
+        this.camTargetYaw = 0;
+        this.camTargetPitch = -0.08;
+        break;
+    }
+  }
+
+  setAscendThrust(val: number): void {
+    this.uiAscendThrust = val;
+  }
+
+  async enterWebXR(): Promise<boolean> {
+    const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
+    if (!xr) return false;
+    const supported = await xr.isSessionSupported('immersive-vr');
+    if (!supported) return false;
+    const session = await xr.requestSession('immersive-vr', {
+      optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+    });
+    await this.renderer.xr.setSession(session);
+    return true;
+  }
+
+  private setRayFromPointer(ev: MouseEvent | PointerEvent | WheelEvent): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.ndc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+  }
+
+  private formatControlReadout(ctrl: InteractiveControl3D, val: number): string {
+    return ctrl.formatValue ? ctrl.formatValue(val) : `${Math.round(val * 100)}%`;
+  }
+
+  private updateHoverFocus(isXrRay = false): void {
+    if (this.keyboard3D.isOpen) {
+      const kHits = this.raycaster.intersectObjects(this.keyboard3D.keyMeshes, false);
+      const k = kHits[0]?.object?.userData?.vkKey as string | undefined;
+      this.keyboard3D.setHoveredKey(k ?? null);
+      this.focusHud.hide();
+      return;
+    }
+
+    if (this.contextMenu3D.isOpen) {
+      const mHits = this.raycaster.intersectObjects(this.contextMenu3D.buttonMeshes, false);
+      const act = mHits[0]?.object?.userData?.contextMenuAction as ContextMenuAction | undefined;
+      this.contextMenu3D.setHoveredAction(act ?? null);
+      if (act) {
+        this.focusHud.hide();
+        return;
+      }
+      if (!this.palette3D.isOpen) {
+        this.focusHud.hide();
+        return;
+      }
+    }
+
+    if (this.systemMenu3D.isOpen) {
+      const sHits = this.raycaster.intersectObjects(this.systemMenu3D.buttonMeshes, false);
+      this.systemMenu3D.setHoveredByObject(sHits[0]?.object ?? null);
+      this.focusHud.hide();
+      return;
+    }
+
+    if (this.dragMode === 'control' && this.activeControl) {
+      this.focusHud.showOnTarget(
+        this.activeControl.hitMesh,
+        this.camera,
+        `${this.activeControl.nodeId.toUpperCase()} · ${this.activeControl.label}`,
+        this.formatControlReadout(this.activeControl, this.activeControl.value),
+        this.activeControl.color,
+        true
+      );
+      return;
+    }
+
+    if (this.activeCableOp) {
+      const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+      const snapped = this.findTargetJackFromRay(targetDir);
+      if (snapped) {
+        this.focusHud.showOnTarget(
+          snapped.mesh,
+          this.camera,
+          `CONNECT TO ${snapped.nodeId.toUpperCase()}`,
+          `${snapped.portId.toUpperCase()} (${snapped.direction.toUpperCase()})`,
+          '#38E8DF',
+          true
+        );
+      } else {
+        this.focusHud.hide();
+      }
+      return;
+    }
+
+    if (this.palette3D.isOpen) {
+      const navHits = this.raycaster.intersectObjects(this.palette3D.navMeshes, false);
+      const navAct = navHits[0] ? this.palette3D.getActionByObject(navHits[0].object) : null;
+      this.palette3D.setHoveredAction(navAct);
+      if (navAct && navHits[0]) {
+        this.palette3D.setHoveredItem(null);
+        this.focusHud.hide();
+        return;
+      }
+
+      const pHits = this.raycaster.intersectObjects(this.palette3D.cardMeshes, false);
+      const spec = pHits[0] ? this.palette3D.getItemByObject(pHits[0].object) : null;
+      this.palette3D.setHoveredItem(spec);
+      if (spec && pHits[0]) {
+        this.focusHud.showOnTarget(pHits[0].object, this.camera, spec.title, spec.subtitle, spec.accentHex, false);
+        return;
+      }
+      if (this.contextMenu3D.isOpen) {
+        this.focusHud.hide();
+        return;
+      }
+    } else if (!isXrRay) {
+      this.palette3D.setHoveredItem(null);
+      this.palette3D.setHoveredAction(null);
+    }
+
+    const padHits = this.raycaster.intersectObjects(
+      this.builder.stepPads.map((p) => p.hitMesh),
+      false
+    );
+    if (padHits.length > 0) {
+      const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
+      const pad = this.builder.stepPadsByKey.get(key);
+      if (pad) {
+        this.focusHud.showOnTarget(
+          pad.hitMesh,
+          this.camera,
+          `${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${String(pad.step + 1).padStart(2, '0')}`,
+          STEP_STATES[pad.state] ?? 'OFF',
+          pad.rowColor,
+          false
+        );
+        return;
+      }
+    }
+
+    const ctrlHits = this.raycaster.intersectObjects(
+      this.builder.controls.map((c) => c.hitMesh),
+      false
+    );
+    if (ctrlHits.length > 0) {
+      const key = String(ctrlHits[0]!.object.userData.controlKey ?? '');
+      const ctrl = this.builder.controlsByKey.get(key);
+      if (ctrl) {
+        this.focusHud.showOnTarget(
+          ctrl.hitMesh,
+          this.camera,
+          `${ctrl.nodeId.toUpperCase()} · ${ctrl.label}`,
+          this.formatControlReadout(ctrl, ctrl.value),
+          ctrl.color,
+          false
+        );
+        return;
+      }
+    }
+
+    // Check plugged connectors before empty sockets so hovering a plug shows Grip-to-Move hint
+    const plugHits = this.raycaster.intersectObjects(this.cables3D.plugHitMeshes, false);
+    if (plugHits.length > 0) {
+      const pInfo = plugHits[0]!.object.userData.plugInfo as PlugHitInfo | undefined;
+      if (pInfo) {
+        this.focusHud.showOnTarget(
+          plugHits[0]!.object,
+          this.camera,
+          `PLUG @ ${pInfo.jackKey.toUpperCase()}`,
+          'TRIGGER: NEW · GRIP/ALT: MOVE',
+          STUDIO_PALETTE_5[2].hex,
+          false
+        );
+        return;
+      }
+    }
+
+    const jackHits = this.raycaster.intersectObjects(
+      this.builder.jacksList.map((j) => j.mesh),
+      false
+    );
+    if (jackHits.length > 0) {
+      const key = String(jackHits[0]!.object.userData.jackKey ?? '');
+      const jack = this.builder.jackMap.get(key);
+      if (jack) {
+        this.focusHud.showOnTarget(
+          jack.mesh,
+          this.camera,
+          `${jack.nodeId.toUpperCase()} · ${jack.direction.toUpperCase()}`,
+          jack.portId.toUpperCase(),
+          jack.direction === 'output' ? STUDIO_PALETTE_5[1].hex : STUDIO_PALETTE_5[0].hex,
+          false
+        );
+        return;
+      }
+    }
+
+    const rackHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
+    if (rackHits.length > 0) {
+      const rid = String(rackHits[0]!.object.userData.rackGrabId ?? '');
+      if (rid) {
+        const rack = this.currentScene?.racks?.find((r) => r.id === rid);
+        this.focusedRackId = rid;
+        this.syncTargetRackUI();
+        this.focusHud.showOnTarget(
+          rackHits[0]!.object,
+          this.camera,
+          `RACK ${(rack?.title ?? rid).toUpperCase()}`,
+          'DRAG / GRIP MOVE · CLICK: FOCUS · M: MENU',
+          STUDIO_PALETTE_5[4].hex,
+          false
+        );
+        return;
+      }
+    }
+
+    const modHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
+    if (modHits.length > 0) {
+      const mid = String(modHits[0]!.object.userData.moduleGrabId ?? '');
+      if (mid) {
+        this.focusHud.showOnTarget(modHits[0]!.object, this.camera, mid.toUpperCase(), 'ALT+DRAG MOVE · M: MENU', STUDIO_PALETTE_5[0].hex, false);
+        return;
+      }
+    }
+
+    const rackBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
+    if (rackBodyHits.length > 0) {
+      const rid = String(rackBodyHits[0]!.object.userData.rackBodyId ?? '');
+      if (rid) {
+        const rack = this.currentScene?.racks?.find((r) => r.id === rid);
+        this.focusedRackId = rid;
+        this.syncTargetRackUI();
+        this.focusHud.showOnTarget(
+          rackBodyHits[0]!.object,
+          this.camera,
+          `RACK ${(rack?.title ?? rid).toUpperCase()}`,
+          'CLICK SELECT · M: MENU',
+          STUDIO_PALETTE_5[4].hex,
+          false
+        );
+        return;
+      }
+    }
+
+    this.focusHud.hide();
+  }
+
+  private triggerPrimaryHit(enablePointerDrag: boolean, ev?: PointerEvent): boolean {
+    if (!this.currentScene) return false;
+
+    // 1. Virtual 3D Billboard Keyboard
+    if (this.keyboard3D.isOpen) {
+      const kHits = this.raycaster.intersectObjects(this.keyboard3D.keyMeshes, false);
+      const vk = kHits[0]?.object?.userData?.vkKey as string | undefined;
+      if (vk) {
+        this.keyboard3D.pressKey(vk);
+        return true;
+      }
+      return true;
+    }
+
+    // 2. 3D Object Context Menu buttons (allow falling through to open Palette if clicked)
+    if (this.contextMenu3D.isOpen) {
+      const mHits = this.raycaster.intersectObjects(this.contextMenu3D.buttonMeshes, false);
+      const act = mHits[0]?.object?.userData?.contextMenuAction as ContextMenuAction | undefined;
+      if (act) {
+        if (this.contextMenu3D.isActionEnabled(act)) {
+          this.executeContextMenuAction(act);
+        }
+        return true;
+      }
+    }
+
+    // 2b. Stage System Menu (SAVE / LOAD / NEW EMPTY / PANIC / PHASE 4 SHARE & BROADCAST)
+    if (this.systemMenu3D.isOpen) {
+      const sHits = this.raycaster.intersectObjects(this.systemMenu3D.buttonMeshes, false);
+      const spec = sHits[0] ? this.systemMenu3D.getHitSpec(sHits[0].object) : null;
+      if (spec) {
+        if (spec.loadSlotId) {
+          const loaded = this.callbacks.onRequestLoadScene?.(spec.loadSlotId);
+          this.systemMenu3D.close();
+          if (loaded) {
+            this.history.recordMutation(this.currentScene, `LOAD ${spec.label}`, () => {
+              Object.assign(this.currentScene!, loaded);
+            });
+            this.focusedRackId = null;
+            this.setSelectedEntity(null);
+            this.loadScene(this.currentScene, false);
+            this.callbacks.onSceneRestored?.(this.currentScene);
+            this.notifyHistory();
+            this.callbacks.onStatusReadout?.(`LOADED SCENE: ${spec.label}`);
+          }
+          return true;
+        }
+        switch (spec.action) {
+          case 'save_scene': {
+            const msg = this.callbacks.onRequestSaveScene?.(this.currentScene) ?? 'SAVED SCENE';
+            this.systemMenu3D.close();
+            this.callbacks.onStatusReadout?.(msg);
+            break;
+          }
+          case 'open_load': {
+            const slots = this.callbacks.onRequestListScenes?.() ?? [];
+            this.systemMenu3D.openLoadList(slots);
+            break;
+          }
+          case 'back':
+            this.systemMenu3D.openMain();
+            break;
+          case 'new_empty':
+            this.systemMenu3D.close();
+            this.createNewEmptyScene();
+            break;
+          case 'panic':
+            this.systemMenu3D.close();
+            this.triggerPanic();
+            break;
+          case 'share_stage':
+            this.callbacks.onStatusReadout?.('SHARE STAGE: RESERVED FOR PHASE 4');
+            break;
+          case 'broadcast_stage':
+            this.callbacks.onStatusReadout?.('BROADCAST DIRECTOR: RESERVED FOR PHASE 4');
+            break;
+          default:
+            this.systemMenu3D.close();
+            break;
+        }
+        return true;
+      }
+      this.systemMenu3D.close();
+      return true;
+    }
+
+    // 3. Click-to-Click second click completion when a cable is already latched in hand!
+    if (this.activeCableOp && this.activeCableOp.clickToClickLatched) {
+      const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+      const target = this.findTargetJackFromRay(targetDir);
+      if (target && target !== this.activeCableOp.anchorJack) {
+        this.commitCableConnection(this.activeCableOp.anchorJack, target, this.activeCableOp.colorHex);
+      } else {
+        this.callbacks.onStatusReadout?.('CABLE PATCH CANCELLED');
+      }
+      this.cancelActiveCableOp();
+      return true;
+    }
+
+    // 4. Hardware Palette navigation buttons & cards (single-click mounts onto focused rack; drag moves freely)
+    if (this.palette3D.isOpen) {
+      const navHits = this.raycaster.intersectObjects(this.palette3D.navMeshes, false);
+      const navAct = navHits[0] ? this.palette3D.getActionByObject(navHits[0].object) : null;
+      if (navAct) {
+        if (navAct === 'prev') this.palette3D.stepPage(-1);
+        else if (navAct === 'next') this.palette3D.stepPage(1);
+        else this.togglePalette(false);
+        return true;
+      }
+
+      const pHits = this.raycaster.intersectObjects(this.palette3D.cardMeshes, false);
+      const spec = pHits[0] ? this.palette3D.getItemByObject(pHits[0].object) : null;
+      if (spec && pHits[0]) {
+        if (enablePointerDrag && ev) {
+          this.pendingPaletteCard = {
+            spec,
+            downX: ev.clientX,
+            downY: ev.clientY,
+            hitPoint: pHits[0].point.clone()
+          };
+        } else {
+          this.handlePaletteCardSingleClick(spec);
+        }
+        return true;
+      }
+    }
+
+    if (this.contextMenu3D.isOpen) {
+      this.contextMenu3D.close();
+      this.syncTargetRackUI();
+      return true;
+    }
+
+    // 5. Desktop Grip equivalent (Alt + Drag, Middle button, or MOVE / SNAP mode):
+    //    First checks plugged cable connectors (relocate plug!), then rack ears, then module headers!
+    const wantsMove = this.grabMode || Boolean(ev?.altKey) || ev?.button === 1;
+    if (wantsMove && enablePointerDrag) {
+      if (!this.performLock && this.tryBeginPlugRelocateFromRay()) {
+        return true;
+      }
+
+      const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
+      if (rHits.length > 0) {
+        const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
+        const rEntry = this.builder.movableRacks.get(rid);
+        if (rEntry) {
+          this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
+          this.dragMode = 'move_rack';
+          this.movingRackId = rid;
+          this.selectRackById(rid);
+          this.beginDesktopMovePlane(rEntry.group.position, rHits[0]!.point);
+          this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
+          return true;
+        }
+      }
+
+      const mHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
+      if (mHits.length > 0) {
+        const mid = String(mHits[0]!.object.userData.moduleGrabId ?? '');
+        if (mid) {
+          this.history.beginTransaction(this.currentScene, `MOVE ${mid}`);
+          this.detachModuleFromRack(mid);
+          const mv = this.builder.movableModules.get(mid);
+          if (mv) {
+            this.dragMode = 'move_module';
+            this.movingModuleId = mid;
+            this.selectModuleById(mid);
+            this.beginDesktopMovePlane(mv.root.position, mHits[0]!.point);
+            this.callbacks.onStatusReadout?.(`MOVING MODULE ${mid}`);
+            return true;
+          }
+        }
+      }
+    }
+
+    // Rack ear handles always support direct dragging
+    if (enablePointerDrag) {
+      const rHitsDirect = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
+      if (rHitsDirect.length > 0) {
+        const rid = String(rHitsDirect[0]!.object.userData.rackGrabId ?? '');
+        const rEntry = this.builder.movableRacks.get(rid);
+        if (rEntry) {
+          this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
+          this.dragMode = 'move_rack';
+          this.movingRackId = rid;
+          this.selectRackById(rid);
+          this.beginDesktopMovePlane(rEntry.group.position, rHitsDirect[0]!.point);
+          this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
+          return true;
+        }
+      }
+    }
+
+    // 6. MatrixSeq16x4 step pads
+    const padHits = this.raycaster.intersectObjects(
+      this.builder.stepPads.map((p) => p.hitMesh),
+      false
+    );
+    if (padHits.length > 0) {
+      const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
+      const pad = this.builder.stepPadsByKey.get(key);
+      if (pad) {
+        const nextState = (pad.state + 1) % 3;
+        this.history.recordMutation(
+          this.currentScene,
+          `${pad.nodeId} STEP ${pad.step + 1}`,
+          () => {
+            const mod = this.currentScene!.modules.find((m) => m.id === pad.nodeId);
+            if (mod) {
+              if (!mod.seqCells) {
+                mod.seqCells = Array.from({ length: 4 }, () => Array(16).fill(0) as number[]);
+              }
+              mod.seqCells[pad.row]![pad.step] = nextState;
+            }
+          }
+        );
+        pad.setState(nextState, false);
+        this.selectModuleById(pad.nodeId);
+        this.notifyHistory();
+        this.callbacks.onSeqStepChange?.(pad.nodeId, pad.row, pad.step, nextState);
+        this.callbacks.onStatusReadout?.(
+          `${pad.nodeId} ${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${pad.step + 1} -> ${STEP_STATES[nextState]}`
+        );
+        return true;
+      }
+    }
+
+    // 7. Knobs, Faders, LED Buttons
+    const ctrlHits = this.raycaster.intersectObjects(
+      this.builder.controls.map((c) => c.hitMesh),
+      false
+    );
+    if (ctrlHits.length > 0) {
+      const hitKey = String(ctrlHits[0]!.object.userData.controlKey ?? '');
+      const ctrl = this.builder.controlsByKey.get(hitKey);
+      if (ctrl) {
+        this.selectModuleById(ctrl.nodeId);
+        if (this.paintMode) {
+          this.history.recordMutation(this.currentScene, `PAINT ${ctrl.nodeId}.${ctrl.paramId}`, () => {
+            const mod = this.currentScene!.modules.find((m) => m.id === ctrl.nodeId);
+            if (mod) {
+              mod.controlColors = { ...(mod.controlColors ?? {}), [ctrl.paramId]: this.activeSwatchHex };
+            }
+          });
+          ctrl.setColor(this.activeSwatchHex);
+          this.notifyHistory();
+          this.callbacks.onStatusReadout?.(`PAINTED ${ctrl.nodeId}.${ctrl.paramId} -> ${this.activeSwatchHex}`);
+          return true;
+        }
+        if (ctrl.kind === 'led_button') {
+          const curStep = Math.round(ctrl.value * (ctrl.steps - 1));
+          const nextStep = (curStep + 1) % Math.max(2, ctrl.steps);
+          const nextNorm = ctrl.steps > 1 ? nextStep / (ctrl.steps - 1) : 0;
+          this.history.recordMutation(this.currentScene, `${ctrl.nodeId}.${ctrl.paramId}`, () => {
+            const mod = this.currentScene!.modules.find((m) => m.id === ctrl.nodeId);
+            if (mod) mod.params[ctrl.paramId] = nextNorm;
+          });
+          ctrl.value = nextNorm;
+          ctrl.updateVisual(nextNorm);
+          this.notifyHistory();
+          this.callbacks.onParamChange?.(ctrl.nodeId, ctrl.paramId, nextNorm);
+          const valStr = this.formatControlReadout(ctrl, nextNorm);
+          this.callbacks.onStatusReadout?.(`${ctrl.nodeId}.${ctrl.paramId}: ${valStr}`);
+          return true;
+        }
+        if (enablePointerDrag && ev) {
+          // Begin single atomic Undo transaction for the entire continuous knob/fader turn!
+          this.history.beginTransaction(this.currentScene, `${ctrl.nodeId}.${ctrl.paramId}`);
+          this.dragMode = 'control';
+          this.activeControl = ctrl;
+          this.dragStartY = ev.clientY;
+          this.dragStartVal = ctrl.value;
+          return true;
+        }
+      }
+    }
+
+    // 8. Patch Sockets: Start pulling a new cable + illuminate internal LEDs of all valid destination sockets!
+    const jackHits = this.raycaster.intersectObjects(
+      this.builder.jacksList.map((j) => j.mesh),
+      false
+    );
+    if (jackHits.length > 0 && !this.performLock) {
+      const key = String(jackHits[0]!.object.userData.jackKey ?? '');
+      const jack = this.builder.jackMap.get(key);
+      if (jack) {
+        this.selectModuleById(jack.nodeId);
+        this.activeCableOp = {
+          mode: 'new_cable',
+          anchorJack: jack,
+          clickToClickLatched: !enablePointerDrag,
+          colorHex: this.activeSwatchHex
+        };
+        if (enablePointerDrag) {
+          this.dragMode = 'cable';
+        }
+        this.refreshCandidateSocketGlows(null);
+        this.updateCableGhostFromRay();
+        this.callbacks.onStatusReadout?.(
+          `PATCHING FROM ${jack.nodeId}.${jack.portId} -> AIM AT GLOWING SOCKET`
+        );
+        return true;
+      }
+    }
+
+    // 9. Spatial Gesture Instruments
+    const spatialHits = this.raycaster.intersectObjects(
+      this.builder.spatialInstruments.map((s) => s.hitMesh),
+      false
+    );
+    if (spatialHits.length > 0) {
+      const nid = String(spatialHits[0]!.object.userData.spatialNodeId ?? '');
+      const sp = this.builder.spatialInstruments.find((s) => s.nodeId === nid);
+      if (sp) {
+        this.selectModuleById(sp.nodeId);
+        if (this.paintMode) {
+          sp.setColor(this.activeSwatchHex);
+          return true;
+        }
+        if (sp.typeId === 'SpatialPercPads') {
+          this.callbacks.onParamChange?.(sp.nodeId, 'strike_vel', 0.92);
+          setTimeout(() => this.callbacks.onParamChange?.(sp.nodeId, 'strike_vel', 0.0), 40);
+          this.callbacks.onStatusReadout?.(`STRUCK SPATIAL PERC POD (${sp.nodeId})`);
+          return true;
+        }
+        if (enablePointerDrag && ev) {
+          this.history.beginTransaction(this.currentScene, `SPATIAL ${sp.nodeId}`);
+          this.dragMode = 'spatial';
+          this.activeSpatial = sp;
+          this.dragStartX = ev.clientX;
+          this.dragStartY = ev.clientY;
+          return true;
+        }
+      }
+    }
+
+    // 10. Clicking a module grab header selects that module
+    const mHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
+    if (mHits.length > 0) {
+      const mid = String(mHits[0]!.object.userData.moduleGrabId ?? '');
+      if (mid) {
+        this.selectModuleById(mid);
+        this.callbacks.onStatusReadout?.(`SELECTED ${mid} (PRESS M FOR MENU)`);
+        return true;
+      }
+    }
+
+    // 11. Clicking anywhere on a rack body/rail focuses & selects that rack
+    const rBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
+    if (rBodyHits.length > 0) {
+      const rid = String(rBodyHits[0]!.object.userData.rackBodyId ?? '');
+      const rack = this.currentScene.racks?.find((r) => r.id === rid);
+      if (rack) {
+        this.focusedRackId = rack.id;
+        this.selectRackById(rack.id);
+        this.callbacks.onStatusReadout?.(`SELECTED RACK ${rack.title} (CLICK PALETTE TO ADD · M: MENU)`);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private beginDesktopMovePlane(objPos: THREE.Vector3, hitPoint: THREE.Vector3): void {
+    this.camera.getWorldDirection(this.tmpCamFwd);
+    this.movePlane.setFromNormalAndCoplanarPoint(this.tmpCamFwd.clone().negate(), objPos);
+    this.moveOffset.copy(objPos).sub(hitPoint);
+  }
+
+  private bindInputHandlers(): void {
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      this.camPresetLerping = false;
+      this.pointerDownX = e.clientX;
+      this.pointerDownY = e.clientY;
+      this.setRayFromPointer(e);
+
+      // Right-click cancels active cable op, deletes hit cable/plug, or opens Context Menu on module/rack!
+      if (e.button === 2) {
+        if (this.activeCableOp) {
+          this.cancelActiveCableOp();
+          this.callbacks.onStatusReadout?.('CABLE PATCH CANCELLED');
+          return;
+        }
+        if (!this.performLock) {
+          const plugHits = this.raycaster.intersectObjects(this.cables3D.plugHitMeshes, false);
+          const plugCid = plugHits[0]?.object?.userData?.cableId as string | undefined;
+          const tubeHits = this.raycaster.intersectObjects(this.cables3D.group.children, true);
+          const cid = plugCid ?? (tubeHits[0]?.object?.userData?.cableId as string | undefined);
+          if (cid) {
+            this.deleteCableById(cid);
+            return;
+          }
+        }
+        const hovered = this.resolveHoveredEntityFromRay();
+        this.toggleContextMenu(hovered ?? undefined);
+        return;
+      }
+
+      if (e.button === 1) {
+        e.preventDefault();
+        if (this.triggerPrimaryHit(true, e)) {
+          this.canvas.setPointerCapture(e.pointerId);
+        }
+        return;
+      }
+
+      if (!this.triggerPrimaryHit(true, e)) {
+        this.dragMode = 'orbit';
+        this.dragStartX = e.clientX;
+        this.dragStartY = e.clientY;
+      }
+      this.canvas.setPointerCapture(e.pointerId);
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      this.setRayFromPointer(e);
+
+      if (this.pendingPaletteCard && this.currentScene) {
+        const dragPx = Math.hypot(e.clientX - this.pendingPaletteCard.downX, e.clientY - this.pendingPaletteCard.downY);
+        if (dragPx >= 7) {
+          const pending = this.pendingPaletteCard;
+          this.pendingPaletteCard = null;
+          if (this.contextMenu3D.isOpen) {
+            this.contextMenu3D.close();
+          }
+          if (pending.spec.kind === 'rack') {
+            const rack = this.spawnRackInFront();
+            if (rack) {
+              this.history.beginTransaction(this.currentScene, `MOVE RACK ${rack.id}`);
+              this.dragMode = 'move_rack';
+              this.movingRackId = rack.id;
+              const rGroup = this.builder.movableRacks.get(rack.id)?.group;
+              if (rGroup) this.beginDesktopMovePlane(rGroup.position, pending.hitPoint);
+            }
+          } else {
+            const mod = this.spawnModuleAt(pending.spec, pending.hitPoint);
+            if (mod) {
+              this.history.beginTransaction(this.currentScene, `MOVE ${mod.id}`);
+              this.detachModuleFromRack(mod.id);
+              this.dragMode = 'move_module';
+              this.movingModuleId = mod.id;
+              const mv = this.builder.movableModules.get(mod.id);
+              if (mv) this.beginDesktopMovePlane(mv.root.position, pending.hitPoint);
+            }
+          }
+        } else {
+          return;
+        }
+      }
+
+      if (this.activeCableOp && !this.dragMode) {
+        this.updateCableGhostFromRay();
+        this.updateHoverFocus(false);
+        return;
+      }
+
+      if (!this.dragMode) {
+        this.updateHoverFocus(false);
+        return;
+      }
+
+      if (this.dragMode === 'control' && this.activeControl) {
+        const dy = this.dragStartY - e.clientY;
+        const scale = e.shiftKey ? 340 : 120;
+        const next = Math.max(0, Math.min(1, this.dragStartVal + dy / scale));
+        this.activeControl.value = next;
+        this.activeControl.updateVisual(next);
+        if (this.currentScene) {
+          const mod = this.currentScene.modules.find((m) => m.id === this.activeControl!.nodeId);
+          if (mod) mod.params[this.activeControl.paramId] = next;
+        }
+        this.callbacks.onParamChange?.(this.activeControl.nodeId, this.activeControl.paramId, next);
+        const valStr = this.formatControlReadout(this.activeControl, next);
+        this.callbacks.onStatusReadout?.(`${this.activeControl.nodeId}.${this.activeControl.paramId}: ${valStr}`);
+        this.updateHoverFocus(false);
+      } else if (this.dragMode === 'move_module' && this.movingModuleId && this.currentScene) {
+        const pt = new THREE.Vector3();
+        if (this.raycaster.ray.intersectPlane(this.movePlane, pt)) {
+          pt.add(this.moveOffset);
+          const mv = this.builder.movableModules.get(this.movingModuleId);
+          const mod = this.currentScene.modules.find((m) => m.id === this.movingModuleId);
+          if (mv && mod) {
+            mv.root.position.set(pt.x, Math.max(0.25, pt.y), pt.z);
+            mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+            this.cables3D.refreshTransforms(this.builder.jackMap);
+          }
+        }
+      } else if (this.dragMode === 'move_rack' && this.movingRackId && this.currentScene) {
+        const pt = new THREE.Vector3();
+        if (this.raycaster.ray.intersectPlane(this.movePlane, pt)) {
+          pt.add(this.moveOffset);
+          const rEntry = this.builder.movableRacks.get(this.movingRackId);
+          const rack = this.currentScene.racks?.find((r) => r.id === this.movingRackId);
+          if (rEntry && rack) {
+            rEntry.group.position.set(pt.x, Math.max(1.06, pt.y), pt.z);
+            rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
+            propagateRackTransformToModules(this.currentScene, rack);
+            this.cables3D.refreshTransforms(this.builder.jackMap);
+            this.syncTargetRackUI();
+          }
+        }
+      } else if (this.dragMode === 'cable' && this.activeCableOp) {
+        this.updateCableGhostFromRay();
+        this.updateHoverFocus(false);
+      } else if (this.dragMode === 'spatial' && this.activeSpatial) {
+        const nx = Math.max(0, Math.min(1, 0.5 + (e.clientX - this.dragStartX) / 220));
+        const ny = Math.max(0, Math.min(1, 0.5 - (e.clientY - this.dragStartY) / 220));
+        if (this.currentScene) {
+          const mod = this.currentScene.modules.find((m) => m.id === this.activeSpatial!.nodeId);
+          if (mod) {
+            if (this.activeSpatial.typeId === 'SnapshotMorphOrb') {
+              mod.params.orb_x = nx;
+              mod.params.orb_y = ny;
+            } else if (this.activeSpatial.typeId === 'AirRibbonTheremin') {
+              mod.params.pos_x = nx;
+              mod.params.height_y = ny;
+            }
+          }
+        }
+        if (this.activeSpatial.typeId === 'SnapshotMorphOrb') {
+          this.callbacks.onMorph3D?.(nx, ny, 0.35);
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'orb_x', nx);
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'orb_y', ny);
+          this.callbacks.onStatusReadout?.(`MORPH ORB X=${nx.toFixed(2)} Y=${ny.toFixed(2)}`);
+        } else if (this.activeSpatial.typeId === 'AirRibbonTheremin') {
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pos_x', nx);
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'height_y', ny);
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pressure', 0.85);
+        }
+      } else if (this.dragMode === 'orbit') {
+        const yaw = this.locomotion.yaw - (e.clientX - this.dragStartX) * 0.005;
+        const pitch = this.locomotion.pitch - (e.clientY - this.dragStartY) * 0.004;
+        this.locomotion.setLookAngles(yaw, pitch);
+        this.dragStartX = e.clientX;
+        this.dragStartY = e.clientY;
+      }
+    });
+
+    this.canvas.addEventListener('pointerup', (e) => {
+      this.setRayFromPointer(e);
+
+      if (this.pendingPaletteCard) {
+        const pending = this.pendingPaletteCard;
+        this.pendingPaletteCard = null;
+        this.handlePaletteCardSingleClick(pending.spec);
+        this.dragMode = null;
+        return;
+      }
+
+      if (this.dragMode === 'orbit') {
+        const movedPx = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
+        if (movedPx < 6) {
+          this.focusedRackId = null;
+          this.setSelectedEntity(null);
+        }
+      } else if (this.dragMode === 'control' && this.currentScene) {
+        if (this.history.commitTransaction(this.currentScene)) {
+          this.notifyHistory();
+          this.callbacks.onSceneMutated?.();
+        }
+      } else if (this.dragMode === 'move_module' || this.dragMode === 'move_rack') {
+        this.finishGrabDrop(this.movingModuleId, this.movingRackId);
+      } else if (this.dragMode === 'cable' && this.activeCableOp) {
+        const movedPx = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
+        if (this.activeCableOp.mode === 'relocate_cable') {
+          this.finishCableOpRelease(true);
+        } else {
+          // Hold-drag vs Click-to-click (per user rule A2)
+          const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+          const target = this.findTargetJackFromRay(targetDir);
+          if (target && target !== this.activeCableOp.anchorJack) {
+            this.commitCableConnection(this.activeCableOp.anchorJack, target, this.activeCableOp.colorHex);
+            this.cancelActiveCableOp();
+          } else if (movedPx < 7) {
+            // Clicked once on source socket -> latch into click-to-click mode!
+            this.activeCableOp.clickToClickLatched = true;
+            this.callbacks.onStatusReadout?.(
+              `CABLE PICKED UP (${this.activeCableOp.anchorJack.nodeId}.${this.activeCableOp.anchorJack.portId}) -> CLICK GLOWING SOCKET`
+            );
+          } else {
+            this.cancelActiveCableOp();
+          }
+        }
+      } else if (this.dragMode === 'spatial' && this.currentScene) {
+        if (this.activeSpatial?.typeId === 'AirRibbonTheremin') {
+          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pressure', 0.0);
+        }
+        if (this.history.commitTransaction(this.currentScene)) {
+          this.notifyHistory();
+          this.callbacks.onSceneMutated?.();
+        }
+      }
+
+      this.dragMode = null;
+      this.activeControl = null;
+      this.activeSpatial = null;
+      this.movingModuleId = null;
+      this.movingRackId = null;
+    });
+
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        // Scroll over open Hardware Palette flips pages cleanly on desktop!
+        if (this.palette3D.isOpen) {
+          this.setRayFromPointer(e);
+          const overPalette = this.raycaster.intersectObject(this.palette3D.backPlate, false);
+          if (overPalette.length > 0) {
+            this.palette3D.stepPage(e.deltaY > 0 ? 1 : -1);
+            return;
+          }
+        }
+        const forward = new THREE.Vector3();
+        this.camera.getWorldDirection(forward);
+        this.locomotion.rigGroup.position.addScaledVector(forward, -e.deltaY * 0.0012);
+      },
+      { passive: false }
+    );
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'INPUT') {
+        return;
+      }
+
+      // Mirror desktop keyboard typing when 3D Virtual Billboard Keyboard is open
+      if (this.keyboard3D.isOpen) {
+        e.preventDefault();
+        if (e.key === 'Enter') this.keyboard3D.pressKey('OK');
+        else if (e.key === 'Escape') this.keyboard3D.pressKey('CANCEL');
+        else if (e.key === 'Backspace') this.keyboard3D.pressKey('BKSP');
+        else if (e.key === ' ') this.keyboard3D.pressKey('SPACE');
+        else if (e.key.length === 1) this.keyboard3D.pressKey(e.key);
+        return;
+      }
+
+      // Undo / Redo keyboard shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+Y)
+      if (e.metaKey || e.ctrlKey) {
+        if (e.code === 'KeyZ') {
+          e.preventDefault();
+          if (e.shiftKey) this.redo();
+          else this.undo();
+          return;
+        }
+        if (e.code === 'KeyY') {
+          e.preventDefault();
+          this.redo();
+          return;
+        }
+      }
+
+      if (e.code === 'Escape') {
+        if (this.activeCableOp) {
+          this.cancelActiveCableOp();
+          this.callbacks.onStatusReadout?.('CABLE PATCH CANCELLED');
+          return;
+        }
+        if (this.contextMenu3D.isOpen) {
+          this.contextMenu3D.close();
+          return;
+        }
+        if (this.systemMenu3D.isOpen) {
+          this.systemMenu3D.close();
+          return;
+        }
+        if (this.palette3D.isOpen) {
+          this.togglePalette(false);
+          return;
+        }
+      }
+
+      // Delete held cable while relocating (Grip + X / Delete / Backspace)
+      if ((e.code === 'KeyX' || e.code === 'Delete' || e.code === 'Backspace') && this.activeCableOp?.mode === 'relocate_cable') {
+        e.preventDefault();
+        this.deleteHeldCable();
+        return;
+      }
+
+      if (e.code === 'KeyM') {
+        e.preventDefault();
+        this.toggleContextMenu();
+        return;
+      }
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        this.togglePalette();
+        return;
+      }
+      if (e.code === 'KeyH') {
+        e.preventDefault();
+        this.cycleCableVisibility();
+        return;
+      }
+      if (e.code === 'BracketLeft' && this.palette3D.isOpen) {
+        this.palette3D.stepPage(-1);
+        return;
+      }
+      if (e.code === 'BracketRight' && this.palette3D.isOpen) {
+        this.palette3D.stepPage(1);
+        return;
+      }
+      this.keysHeld.add(e.code);
+    });
+
+    window.addEventListener('keyup', (e) => {
+      this.keysHeld.delete(e.code);
+    });
+  }
+
+  private readonly tick = (nowMs: number): void => {
+    const dt = (nowMs - this.lastFrame) / 1000;
+    const tSec = (nowMs - this.animStart) / 1000;
+    this.lastFrame = nowMs;
+
+    const presenting = this.renderer.xr.isPresenting;
+
+    if (presenting && this.xrControllers.length >= 2) {
+      const leftIdx = this.getHandedControllerIndex('left');
+      const rightIdx = this.getHandedControllerIndex('right');
+      const leftCtrl = this.xrControllers[leftIdx]!;
+      const rightCtrl = this.xrControllers[rightIdx]!;
+      const leftSrc = this.xrGripInputSources[leftIdx];
+      const rightSrc = this.xrGripInputSources[rightIdx];
+
+      if (this.palette3D.isOpen) {
+        leftCtrl.getWorldPosition(this.tmpVecA);
+        leftCtrl.getWorldQuaternion(this.tmpQuat);
+        this.tmpVecA.add(new THREE.Vector3(0, 0.16, -0.08).applyQuaternion(this.tmpQuat));
+        this.camera.getWorldQuaternion(this.tmpQuat);
+        this.palette3D.attachToPose(this.tmpVecA, this.tmpQuat);
+
+        const stickX = leftSrc?.gamepad?.axes[2] ?? 0;
+        if (Math.abs(stickX) > 0.65) {
+          if (!this.xrStickLatched) {
+            this.palette3D.stepPage(stickX > 0 ? 1 : -1);
+            this.xrStickLatched = true;
+          }
+        } else {
+          this.xrStickLatched = false;
+        }
+      }
+
+      // XR Face Buttons per user rule A4:
+      // Right A = Undo, Right B = Redo, Left X = Context Menu (or Delete held cable!), Left Y = Cable Visibility
+      const aPressed = Boolean(rightSrc?.gamepad?.buttons[4]?.pressed);
+      const bPressed = Boolean(rightSrc?.gamepad?.buttons[5]?.pressed);
+      const xPressed = Boolean(leftSrc?.gamepad?.buttons[4]?.pressed);
+      const yPressed = Boolean(leftSrc?.gamepad?.buttons[5]?.pressed);
+
+      if (aPressed && !this.xrBtnLatched.a) this.undo();
+      this.xrBtnLatched.a = aPressed;
+
+      if (bPressed && !this.xrBtnLatched.b) this.redo();
+      this.xrBtnLatched.b = bPressed;
+
+      if (xPressed && !this.xrBtnLatched.x) {
+        if (this.activeCableOp?.mode === 'relocate_cable') {
+          this.deleteHeldCable();
+        } else {
+          this.aimRayFromController(rightCtrl);
+          this.toggleContextMenu();
+        }
+      }
+      this.xrBtnLatched.x = xPressed;
+
+      if (yPressed && !this.xrBtnLatched.y) {
+        this.cycleCableVisibility();
+      }
+      this.xrBtnLatched.y = yPressed;
+
+      if (this.xrLocomotionGrab) {
+        rightCtrl.getWorldPosition(this.tmpVecA);
+        this.locomotion.updateWorldGrab(this.tmpVecA);
+      } else if (this.activeCableOp) {
+        this.aimRayFromController(rightCtrl);
+        this.updateCableGhostFromRay();
+        this.updateHoverFocus(true);
+      } else if (this.xrMovingModuleId && this.currentScene) {
+        this.aimRayFromController(rightCtrl);
+        this.raycaster.ray.at(this.xrMoveDist, this.tmpVecA);
+        const mv = this.builder.movableModules.get(this.xrMovingModuleId);
+        const mod = this.currentScene.modules.find((m) => m.id === this.xrMovingModuleId);
+        if (mv && mod) {
+          mv.root.position.set(this.tmpVecA.x, Math.max(0.25, this.tmpVecA.y), this.tmpVecA.z);
+          mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+          this.cables3D.refreshTransforms(this.builder.jackMap);
+        }
+      } else if (this.xrMovingRackId && this.currentScene) {
+        this.aimRayFromController(rightCtrl);
+        this.raycaster.ray.at(this.xrMoveDist, this.tmpVecA);
+        const rEntry = this.builder.movableRacks.get(this.xrMovingRackId);
+        const rack = this.currentScene.racks?.find((r) => r.id === this.xrMovingRackId);
+        if (rEntry && rack) {
+          rEntry.group.position.set(this.tmpVecA.x, Math.max(1.06, this.tmpVecA.y), this.tmpVecA.z);
+          rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
+          propagateRackTransformToModules(this.currentScene, rack);
+          this.cables3D.refreshTransforms(this.builder.jackMap);
+          this.syncTargetRackUI();
+        }
+      } else {
+        this.aimRayFromController(rightCtrl);
+        this.updateHoverFocus(true);
+      }
+    }
+
+    if (this.camPresetLerping) {
+      this.locomotion.rigGroup.position.lerp(this.camTargetPos, 0.1);
+      const yNext = this.locomotion.yaw + (this.camTargetYaw - this.locomotion.yaw) * 0.1;
+      const pNext = this.locomotion.pitch + (this.camTargetPitch - this.locomotion.pitch) * 0.1;
+      this.locomotion.setLookAngles(yNext, pNext);
+      if (this.locomotion.rigGroup.position.distanceTo(this.camTargetPos) < 0.01) {
+        this.camPresetLerping = false;
+      }
+    }
+
+    const input: ZeroGInputState = {
+      forward: (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp') ? 1 : 0) -
+        (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown') ? 1 : 0),
+      right: (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0) -
+        (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft') ? 1 : 0),
+      ascend:
+        this.uiAscendThrust +
+        (this.keysHeld.has('KeyE') || this.keysHeld.has('Space') ? 1 : 0) -
+        (this.keysHeld.has('KeyQ') || this.keysHeld.has('KeyC') ? 1 : 0),
+      boost: this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight')
+    };
+
+    if (!this.keyboard3D.isOpen && (input.forward !== 0 || input.right !== 0 || input.ascend !== 0 || this.locomotion.velocity.lengthSq() > 1e-5)) {
+      this.locomotion.step(input, dt);
+    }
+
+    if (!presenting) {
+      this.locomotion.applyRotationToCamera(this.camera);
+      if (this.palette3D.isOpen) {
+        this.positionOverlayBillboard(this.palette3D.group, -0.28, -0.02, -0.72);
+      }
+      if (this.contextMenu3D.isOpen) {
+        this.positionOverlayBillboard(this.contextMenu3D.group, 0.0, 0.02, -0.62);
+      }
+      if (this.systemMenu3D.isOpen) {
+        this.positionOverlayBillboard(this.systemMenu3D.group, 0.0, 0.02, -0.64);
+      }
+      if (this.keyboard3D.isOpen) {
+        this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
+      }
+    }
+
+    if (this.callbacks.onSpatialPoseFrame) {
+      this.camera.getWorldPosition(this.tmpCamPos);
+      this.camera.getWorldDirection(this.tmpCamFwd);
+      this.tmpCamUp.set(0, 1, 0).applyQuaternion(this.camera.getWorldQuaternion(this.tmpQuat)).normalize();
+      const [spkL, spkR] = this.builder.getSpeakerWorldPositions();
+      this.callbacks.onSpatialPoseFrame(
+        [this.tmpCamPos.x, this.tmpCamPos.y, this.tmpCamPos.z],
+        [this.tmpCamFwd.x, this.tmpCamFwd.y, this.tmpCamFwd.z],
+        [this.tmpCamUp.x, this.tmpCamUp.y, this.tmpCamUp.z],
+        spkL ? [spkL.x, spkL.y, spkL.z] : undefined,
+        spkR ? [spkR.x, spkR.y, spkR.z] : undefined
+      );
+    }
+
+    this.updateMotes?.(tSec);
+    if (this.currentScene) {
+      this.builder.updateTelemetry(
+        this.latestRmsL,
+        this.latestRmsR,
+        this.latestPeakL,
+        this.latestPeakR,
+        tSec,
+        this.latestPortVoltages,
+        this.currentScene
+      );
+      this.cables3D.updateTelemetry(tSec, this.latestPortVoltages, this.builder.jackMap);
+    }
+
+    this.renderer.render(this.scene, this.camera);
+  };
+
+  dispose(): void {
+    window.removeEventListener('resize', this.resize);
+    this.renderer.setAnimationLoop(null);
+    this.envTex?.dispose();
+    this.renderer.dispose();
+  }
+}

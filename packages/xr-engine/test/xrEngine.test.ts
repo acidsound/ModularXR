@@ -1,0 +1,408 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import {
+  MODULE_CATALOG,
+  createDefaultStudioStageScene,
+  createEmptyStageScene,
+  getModuleDescriptor,
+  validateMxrScene,
+  type MxrModuleNode
+} from '@modularxr/scene-schema';
+import { KIT_FILES } from '../src/assets/KitAssetLoader.js';
+import { buildSweptTubeGeometry, evalCableCurveC2 } from '../src/cables/CableSystem3D.js';
+import { UndoRedoManager } from '../src/history/UndoRedoManager.js';
+import { ZeroGLocomotion } from '../src/locomotion/ZeroGLocomotion.js';
+import {
+  auditModuleLayoutCollisions,
+  auditRackPanelOverlaps,
+  computeRackBottomEdgeY,
+  findNextOpenSlotOnRack,
+  propagateRackTransformToModules,
+  solveMagneticModulePlacement
+} from '../src/rack/PlacementSolver.js';
+import { LeftHandPalette3D } from '../src/ui/LeftHandPalette3D.js';
+import { ObjectContextMenu3D } from '../src/ui/ObjectContextMenu3D.js';
+import { StageSystemMenu3D } from '../src/ui/StageSystemMenu3D.js';
+import { VirtualKeyboard3D } from '../src/ui/VirtualKeyboard3D.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const SRC_ROOT = resolve(__dirname, '../src');
+const KIT_DIR = resolve(__dirname, '../assets/kit');
+
+async function collectTsFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const e of entries) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) files.push(...(await collectTsFiles(p)));
+    else if (e.name.endsWith('.ts')) files.push(p);
+  }
+  return files;
+}
+
+describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placement', () => {
+  it('enforces Zero-Primitive rule across all TypeScript sources', async () => {
+    const files = await collectTsFiles(SRC_ROOT);
+    expect(files.length).toBeGreaterThanOrEqual(9);
+    const forbidden = /\b(BoxGeometry|CylinderGeometry|SphereGeometry|IcosahedronGeometry)\b/;
+    for (const file of files) {
+      const code = await readFile(file, 'utf8');
+      expect(forbidden.test(code), `Forbidden primitive found in ${file}`).toBe(false);
+    }
+  });
+
+  it('verifies all 14 .glb CAD files have outward triangle winding and flat (0,0,1) dial_cap normals', async () => {
+    expect(KIT_FILES).toHaveLength(14);
+    for (const fname of KIT_FILES) {
+      const buf = await readFile(join(KIT_DIR, fname));
+      expect(buf.toString('ascii', 0, 4)).toBe('glTF');
+      expect(buf.readUInt32LE(4)).toBe(2);
+      const jsonLen = buf.readUInt32LE(12);
+      const gltf = JSON.parse(buf.subarray(20, 20 + jsonLen).toString('utf8')) as {
+        meshes: Array<{
+          name: string;
+          primitives: Array<{ attributes: { POSITION: number; NORMAL: number }; indices: number }>;
+        }>;
+        accessors: Array<{ bufferView: number; count: number }>;
+        bufferViews: Array<{ byteOffset?: number }>;
+      };
+      expect(gltf.meshes.length).toBeGreaterThanOrEqual(1);
+      const binStart = 20 + jsonLen + 8;
+
+      // Verify every non-degenerate triangle across all 14 .glb meshes has outward CCW winding
+      for (const mesh of gltf.meshes) {
+        const prim = mesh.primitives[0]!;
+        const posAcc = gltf.accessors[prim.attributes.POSITION]!;
+        const normAcc = gltf.accessors[prim.attributes.NORMAL]!;
+        const idxAcc = gltf.accessors[prim.indices]!;
+        const posOff = binStart + (gltf.bufferViews[posAcc.bufferView]!.byteOffset ?? 0);
+        const normOff = binStart + (gltf.bufferViews[normAcc.bufferView]!.byteOffset ?? 0);
+        const idxOff = binStart + (gltf.bufferViews[idxAcc.bufferView]!.byteOffset ?? 0);
+
+        for (let t = 0; t < idxAcc.count; t += 3) {
+          const i0 = buf.readUInt32LE(idxOff + t * 4);
+          const i1 = buf.readUInt32LE(idxOff + (t + 1) * 4);
+          const i2 = buf.readUInt32LE(idxOff + (t + 2) * 4);
+
+          const ax = buf.readFloatLE(posOff + i0 * 12);
+          const ay = buf.readFloatLE(posOff + i0 * 12 + 4);
+          const az = buf.readFloatLE(posOff + i0 * 12 + 8);
+          const bx = buf.readFloatLE(posOff + i1 * 12);
+          const by = buf.readFloatLE(posOff + i1 * 12 + 4);
+          const bz = buf.readFloatLE(posOff + i1 * 12 + 8);
+          const cx = buf.readFloatLE(posOff + i2 * 12);
+          const cy = buf.readFloatLE(posOff + i2 * 12 + 4);
+          const cz = buf.readFloatLE(posOff + i2 * 12 + 8);
+
+          const ux = bx - ax, uy = by - ay, uz = bz - az;
+          const vx = cx - ax, vy = cy - ay, vz = cz - az;
+          const gx = uy * vz - uz * vy;
+          const gy = uz * vx - ux * vz;
+          const gz = ux * vy - uy * vx;
+          if (Math.hypot(gx, gy, gz) < 1e-10) continue;
+
+          const nx = buf.readFloatLE(normOff + i0 * 12);
+          const ny = buf.readFloatLE(normOff + i0 * 12 + 4);
+          const nz = buf.readFloatLE(normOff + i0 * 12 + 8);
+          expect(gx * nx + gy * ny + gz * nz, `Inverted face in ${fname}:${mesh.name}`).toBeGreaterThan(0);
+        }
+      }
+    }
+
+    const dialBuf = await readFile(join(KIT_DIR, '04_dial_scalloped_10flute.glb'));
+    const jsonLen = dialBuf.readUInt32LE(12);
+    const gltf = JSON.parse(dialBuf.subarray(20, 20 + jsonLen).toString('utf8')) as {
+      meshes: Array<{ name: string; primitives: Array<{ attributes: { NORMAL: number } }> }>;
+      accessors: Array<{ bufferView: number }>;
+      bufferViews: Array<{ byteOffset?: number }>;
+    };
+    const binStart = 20 + jsonLen + 8;
+    const capMesh = gltf.meshes.find((m) => m.name === 'dial_cap')!;
+    const normAccIdx = capMesh.primitives[0]!.attributes.NORMAL;
+    const bv = gltf.bufferViews[gltf.accessors[normAccIdx]!.bufferView]!;
+    const nz = dialBuf.readFloatLE(binStart + (bv.byteOffset ?? 0) + 8);
+    expect(nz).toBeGreaterThan(0.99);
+
+    // Verify 09_jack_hex_thonkiconn.glb includes true hollow_bore + internal bore_led meshes
+    const jackBuf = await readFile(join(KIT_DIR, '09_jack_hex_thonkiconn.glb'));
+    const jackJsonLen = jackBuf.readUInt32LE(12);
+    const jackGltf = JSON.parse(jackBuf.subarray(20, 20 + jackJsonLen).toString('utf8')) as {
+      meshes: Array<{ name: string }>;
+    };
+    const jackMeshNames = jackGltf.meshes.map((m) => m.name);
+    expect(jackMeshNames).toContain('hollow_bore');
+    expect(jackMeshNames).toContain('bore_led');
+  });
+
+  it('collapses continuous knob turns into a single Undo/Redo step and supports billboard menu & keyboard', () => {
+    const scene = createDefaultStudioStageScene();
+    const vcf = scene.modules.find((m) => m.id === 'vcf_1')!;
+    vcf.params.cutoff = 0.2;
+
+    const history = new UndoRedoManager();
+    history.beginTransaction(scene, 'vcf_1.cutoff');
+    // Simulate continuous drag through 0.3 -> 0.4 -> 0.5 -> 0.6 -> 0.7
+    for (const stepVal of [0.3, 0.4, 0.5, 0.6, 0.7]) {
+      vcf.params.cutoff = stepVal;
+    }
+    expect(history.commitTransaction(scene)).toBe(true);
+    expect(history.undoCount).toBe(1);
+
+    // Undo jumps straight back to 0.2 (the fixed value BEFORE turning), NOT 0.6!
+    const undone = history.undo()!;
+    expect(undone.scene.modules.find((m) => m.id === 'vcf_1')!.params.cutoff).toBeCloseTo(0.2, 5);
+
+    const redone = history.redo()!;
+    expect(redone.scene.modules.find((m) => m.id === 'vcf_1')!.params.cutoff).toBeCloseTo(0.7, 5);
+
+    // Verify VirtualKeyboard3D input & confirm
+    const kb = new VirtualKeyboard3D();
+    let savedText = '';
+    kb.open('RENAME RACK', 'OLD', (txt) => {
+      savedText = txt;
+    });
+    kb.pressKey('CLEAR');
+    kb.pressKey('L');
+    kb.pressKey('E');
+    kb.pressKey('A');
+    kb.pressKey('D');
+    kb.pressKey('SPACE');
+    kb.pressKey('1');
+    kb.pressKey('2');
+    kb.pressKey('BKSP');
+    kb.pressKey('OK');
+    expect(savedText).toBe('LEAD 1');
+
+    // Verify ObjectContextMenu3D & LeftHandPalette3D desktop nav buttons
+    const menu = new ObjectContextMenu3D();
+    menu.openFor({ kind: 'rack', id: 'rack_groove', label: 'GROOVE' });
+    expect(menu.isActionEnabled('rename')).toBe(true);
+    expect(menu.isActionEnabled('duplicate')).toBe(true);
+    menu.openFor({ kind: 'cable', id: 's_clk', label: 's_clk' });
+    expect(menu.isActionEnabled('rename')).toBe(false);
+    expect(menu.isActionEnabled('delete')).toBe(true);
+
+    const palette = new LeftHandPalette3D();
+    expect(palette.navMeshes.length).toBe(3);
+    const p0 = palette.currentPage;
+    palette.stepPage(1);
+    expect(palette.currentPage).toBe((p0 + 1) % palette.pageCount);
+
+    // Verify StageSystemMenu3D (Save, Load, New Empty, Panic, Share/Broadcast Phase 4 slots) & createEmptyStageScene
+    const emptyScene = createEmptyStageScene();
+    expect(validateMxrScene(emptyScene).valid).toBe(true);
+    expect(computeRackBottomEdgeY(emptyScene.racks![0]!)).toBeGreaterThanOrEqual(1.0);
+
+    const sysMenu = new StageSystemMenu3D();
+    sysMenu.openMain();
+    expect(sysMenu.isOpen).toBe(true);
+    expect(sysMenu.currentView).toBe('main');
+    const mainActions = sysMenu.buttonMeshes
+      .map((m) => sysMenu.getHitSpec(m)?.action)
+      .filter(Boolean);
+    expect(mainActions).toEqual([
+      'save_scene',
+      'open_load',
+      'new_empty',
+      'panic',
+      'share_stage',
+      'broadcast_stage',
+      'close'
+    ]);
+    sysMenu.openLoadList([{ id: 'preset_groove', label: 'STANDING GROOVE' }]);
+    expect(sysMenu.currentView).toBe('load');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.loadSlotId).toBe('preset_groove');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.action).toBe('back');
+  });
+
+  it('audits all 19 catalog modules for zero control/button/jack overlap and panel bounds', () => {
+    for (const desc of MODULE_CATALOG) {
+      expect(auditModuleLayoutCollisions(desc)).toEqual([]);
+    }
+  });
+
+  it('verifies LeftHandPalette3D uses depth-free overlay materials so scene objects never occlude it', () => {
+    const palette = new LeftHandPalette3D();
+    palette.group.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mat = obj.material as THREE.Material;
+        expect(mat.depthTest).toBe(false);
+        expect(mat.depthWrite).toBe(false);
+      }
+    });
+  });
+
+  it('verifies standing-height default stage racks >= 1.00m and zero panel overlap', () => {
+    const scene = createDefaultStudioStageScene();
+    for (const rack of scene.racks ?? []) {
+      expect(computeRackBottomEdgeY(rack)).toBeGreaterThanOrEqual(1.0);
+    }
+    expect(auditRackPanelOverlaps(scene)).toEqual([]);
+  });
+
+  it('snaps MatrixSeq16x4 magnetically for serial (16x2) horizontal and parallel vertical chains, and moves rack children', () => {
+    const scene = createDefaultStudioStageScene();
+    const seq2Desc = getModuleDescriptor('MatrixSeq16x4')!;
+    const seq2Node: MxrModuleNode = {
+      id: 'seq_2',
+      typeId: 'MatrixSeq16x4',
+      panelFinish: 'matte_black',
+      accentColor: '#38E8DF',
+      rackId: null,
+      position: [0, 1.16, -0.34],
+      params: Object.fromEntries(seq2Desc.params.map((p) => [p.id, p.defaultNorm]))
+    };
+
+    const seq1 = scene.modules.find((m) => m.id === 'seq_1')!;
+    const seq1Detached: MxrModuleNode = { ...seq1, rackId: null, position: [0.0, 1.35, -0.25], rotation: [0, 0, 0] };
+    const freeScene = { ...scene, racks: [], modules: [seq1Detached] };
+    const hSnap = solveMagneticModulePlacement(freeScene, seq2Node, [0.33, 1.35, -0.25], [0, 0, 0]);
+    expect(hSnap.snappedKind).toBe('horizontal_edge');
+    expect(hSnap.seqLink?.mode).toBe(1);
+    expect(hSnap.seqLink?.fromNode).toBe('seq_1');
+    expect(hSnap.seqLink?.toNode).toBe('seq_2');
+
+    const vSnap = solveMagneticModulePlacement(freeScene, seq2Node, [0.0, 1.35 + 0.23, -0.25], [0, 0, 0]);
+    expect(vSnap.snappedKind).toBe('vertical_edge');
+    expect(vSnap.seqLink?.mode).toBe(2);
+
+    const rackGroove = scene.racks!.find((r) => r.id === 'rack_groove')!;
+    propagateRackTransformToModules(scene, rackGroove);
+    const prevY = seq1.position[1];
+    rackGroove.position[1] += 0.25;
+    propagateRackTransformToModules(scene, rackGroove);
+    expect(seq1.position[1] - prevY).toBeCloseTo(0.25, 4);
+  });
+
+  it('evaluates C2 cable tangents and outward CCW swept tube triangle normals', () => {
+    const p0 = new THREE.Vector3(-0.2, 0.2, 0.05);
+    const n0 = new THREE.Vector3(0, 0.3, 1).normalize();
+    const p1 = new THREE.Vector3(0.3, -0.05, 0.22);
+    const n1 = new THREE.Vector3(0, 0.85, 0.5).normalize();
+
+    const startA = new THREE.Vector3();
+    const startB = new THREE.Vector3();
+    evalCableCurveC2(p0, n0, p1, n1, 0.08, 0.0, startA);
+    evalCableCurveC2(p0, n0, p1, n1, 0.08, 0.002, startB);
+
+    const exitDir = startB.sub(startA).normalize();
+    expect(exitDir.dot(n0)).toBeGreaterThan(0.99);
+
+    const tube = buildSweptTubeGeometry(p0, n0, p1, n1, 0.08);
+    const pos = tube.getAttribute('position');
+    const norm = tube.getAttribute('normal');
+    const idx = tube.getIndex()!;
+    const va = new THREE.Vector3(), vb = new THREE.Vector3(), vc = new THREE.Vector3();
+    const vn = new THREE.Vector3(), faceN = new THREE.Vector3();
+    for (let t = 0; t < idx.count; t += 3) {
+      const i0 = idx.getX(t), i1 = idx.getX(t + 1), i2 = idx.getX(t + 2);
+      va.fromBufferAttribute(pos, i0);
+      vb.fromBufferAttribute(pos, i1);
+      vc.fromBufferAttribute(pos, i2);
+      faceN.subVectors(vb, va).cross(new THREE.Vector3().subVectors(vc, va));
+      if (faceN.lengthSq() < 1e-16) continue;
+      vn.fromBufferAttribute(norm, i0);
+      expect(faceN.dot(vn)).toBeGreaterThan(0);
+    }
+  });
+
+  it('steps inertial Zero-G ascent/descent while locking World +Y horizon roll to zero', () => {
+    const loco = new ZeroGLocomotion(new THREE.Vector3(0, 1.34, 0.52));
+    loco.setLookAngles(0.35, -0.2);
+    const cam = new THREE.PerspectiveCamera();
+    loco.applyRotationToCamera(cam);
+    expect(cam.rotation.z).toBe(0);
+
+    const y0 = loco.rigGroup.position.y;
+    for (let i = 0; i < 20; i++) {
+      loco.step({ forward: 0, right: 0, ascend: 1, boost: false }, 0.016);
+    }
+    expect(loco.rigGroup.position.y).toBeGreaterThan(y0);
+    loco.setLookAngles(0.5, 4.0);
+    expect(loco.pitch).toBeLessThanOrEqual(1.25);
+  });
+
+  it('auto-mounts consecutive modules onto a focused rack with zero overlap, serial sequencer chaining, interior gap filling, and full detection', () => {
+    const empty = createEmptyStageScene();
+    const rack = empty.racks![0]!;
+    rack.hpWidth = 96; // 36 (seqA) + 20 (vcoGap) + 36 (seqB) = 92HP; leaves 4HP remainder
+
+    // 1. Two MatrixSeq16x4 (36HP each) separated by a 20HP WavetableVCO pack left-to-right
+    const s1Desc = getModuleDescriptor('MatrixSeq16x4')!;
+    const seqA: MxrModuleNode = {
+      id: 'seq_a',
+      typeId: 'MatrixSeq16x4',
+      panelFinish: s1Desc.panelFinish,
+      accentColor: '#38E8DF',
+      rackId: null,
+      position: [0, 1.2, -0.35],
+      params: {}
+    };
+    const slotA = findNextOpenSlotOnRack(empty, rack, seqA)!;
+    expect(slotA).not.toBeNull();
+    seqA.rackId = slotA.rackId;
+    seqA.slotX = slotA.slotX;
+    seqA.position = slotA.worldPosition;
+    seqA.rotation = slotA.worldRotation;
+    empty.modules.push(seqA);
+
+    const vcoDesc = getModuleDescriptor('WavetableVCO')!;
+    const vcoGap: MxrModuleNode = {
+      id: 'vco_mid',
+      typeId: 'WavetableVCO',
+      panelFinish: vcoDesc.panelFinish,
+      accentColor: '#FF4757',
+      rackId: null,
+      position: [0, 1.2, -0.35],
+      params: {}
+    };
+    const slotMid = findNextOpenSlotOnRack(empty, rack, vcoGap)!;
+    expect(slotMid).not.toBeNull();
+    vcoGap.rackId = slotMid.rackId;
+    vcoGap.slotX = slotMid.slotX;
+    vcoGap.position = slotMid.worldPosition;
+    vcoGap.rotation = slotMid.worldRotation;
+    empty.modules.push(vcoGap);
+
+    const seqB: MxrModuleNode = {
+      id: 'seq_b',
+      typeId: 'MatrixSeq16x4',
+      panelFinish: s1Desc.panelFinish,
+      accentColor: '#38E8DF',
+      rackId: null,
+      position: [0, 1.2, -0.35],
+      params: {}
+    };
+    const slotB = findNextOpenSlotOnRack(empty, rack, seqB)!;
+    expect(slotB).not.toBeNull();
+    seqB.rackId = slotB.rackId;
+    seqB.slotX = slotB.slotX;
+    seqB.position = slotB.worldPosition;
+    seqB.rotation = slotB.worldRotation;
+    empty.modules.push(seqB);
+    expect(auditRackPanelOverlaps(empty)).toEqual([]);
+
+    // Remaining space after 36 + 20 + 36 = 92HP is 4HP, so a 20HP VCO cannot fit -> returns null
+    const overflowVco: MxrModuleNode = { ...vcoGap, id: 'vco_over' };
+    expect(findNextOpenSlotOnRack(empty, rack, overflowVco)).toBeNull();
+
+    // Remove the middle 20HP module -> a new 20HP module fits cleanly into that interior gap
+    empty.modules = empty.modules.filter((m) => m.id !== 'vco_mid');
+    const slotInterior = findNextOpenSlotOnRack(empty, rack, overflowVco)!;
+    expect(slotInterior).not.toBeNull();
+    overflowVco.rackId = slotInterior.rackId;
+    overflowVco.slotX = slotInterior.slotX;
+    empty.modules.push(overflowVco);
+    expect(auditRackPanelOverlaps(empty)).toEqual([]);
+
+    // Also verify adjacent MatrixSeq16x4 placement triggers serial link (mode 1)
+    const wideRack = { ...rack, id: 'rack_wide', hpWidth: 104 };
+    const serialScene = { ...empty, racks: [wideRack], modules: [{ ...seqA, rackId: wideRack.id, slotX: -wideRack.hpWidth * 0.0089 * 0.5 + 36 * 0.0089 * 0.5 }] };
+    const serialNext: MxrModuleNode = { ...seqB, id: 'seq_serial' };
+    const serialSlot = findNextOpenSlotOnRack(serialScene, wideRack, serialNext)!;
+    expect(serialSlot.seqLink).toEqual({ fromNode: 'seq_a', toNode: 'seq_serial', mode: 1 });
+  });
+});

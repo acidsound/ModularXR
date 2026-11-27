@@ -1,0 +1,31 @@
+{
+  "name": "@modularxr/audio-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./worklet": {
+      "types": "./dist/workletProcessor.d.ts",
+      "import": "./dist/workletProcessor.js"
+    },
+    "./wasm": "./wasm/dsp-core.wasm"
+  },
+  "dependencies": {
+    "@grame/faustwasm": "^0.23.0",
+    "@modularxr/plugin-sdk": "workspace:*",
+    "@modularxr/scene-schema": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.4"
+  }
+}

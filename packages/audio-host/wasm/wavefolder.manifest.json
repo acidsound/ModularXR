@@ -1,0 +1,16 @@
+{
+  "abiVersion": 1,
+  "moduleTypeId": "WavefolderPlugin",
+  "hpWidth": 10,
+  "panelTitle": "WAVEFOLDER",
+  "ports": [
+    { "id": "in", "label": "IN", "direction": "input", "signalHint": "audio", "panelXMm": 14, "panelYMm": 32, "defaultValue": 0 },
+    { "id": "fold_cv", "label": "FOLD CV", "direction": "input", "signalHint": "bipolar_cv", "panelXMm": 52, "panelYMm": 32, "defaultValue": 0 },
+    { "id": "out", "label": "OUT", "direction": "output", "signalHint": "audio", "panelXMm": 52, "panelYMm": 72, "defaultValue": 0 }
+  ],
+  "params": [
+    { "id": "fold", "label": "FOLD", "controlKind": "dial", "minValue": 0, "maxValue": 1, "defaultValue": 0.55, "diameterMm": 50, "primary": true, "panelXMm": 38, "panelYMm": 182 },
+    { "id": "sym", "label": "SYM", "controlKind": "dial", "minValue": -1, "maxValue": 1, "defaultValue": 0.5, "diameterMm": 36, "panelXMm": 116, "panelYMm": 182 },
+    { "id": "bypass", "label": "BYPASS", "controlKind": "led_button", "minValue": 0, "maxValue": 1, "defaultValue": 0, "stepCount": 2, "diameterMm": 22, "panelXMm": 45, "panelYMm": 116 }
+  ]
+}

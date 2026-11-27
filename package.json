@@ -1,0 +1,25 @@
+{
+  "name": "modularxr-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "build:assets": "python3 tools/asset-forge/generate_kit.py",
+    "build:native": "cmake -S packages/dsp-core -B packages/dsp-core/build-native -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build packages/dsp-core/build-native",
+    "test:native": "pnpm run build:native && ctest --test-dir packages/dsp-core/build-native --output-on-failure",
+    "build:wasm": "emcmake cmake -S packages/dsp-core -B packages/dsp-core/build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build packages/dsp-core/build-wasm && mkdir -p packages/audio-host/wasm && cp packages/dsp-core/dist/dsp-core.wasm packages/audio-host/wasm/dsp-core.wasm && emcc -O3 -fno-exceptions -Ipackages/plugin-sdk/include packages/plugin-sdk/examples/wavefolder/wavefolder.c -sSTANDALONE_WASM=1 --no-entry -sERROR_ON_UNDEFINED_SYMBOLS=0 -o packages/audio-host/wasm/wavefolder.wasm && cp packages/plugin-sdk/examples/wavefolder/manifest.json packages/audio-host/wasm/wavefolder.manifest.json",
+    "build": "pnpm run build:assets && pnpm run build:wasm && pnpm -r build",
+    "test": "pnpm run test:native && pnpm run build && pnpm -r test",
+    "dev": "pnpm --filter @modularxr/web dev"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.4"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

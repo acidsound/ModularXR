@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ModularXR — 3D WebXR Studio Stage</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <canvas id="xr-stage-canvas"></canvas>
+
+    <header class="hud-top">
+      <div class="hud-group">
+        <button id="audio-btn" class="btn btn-primary" type="button">▶ PLAY GROOVE</button>
+        <button id="xr-btn" class="btn" type="button">ENTER XR</button>
+        <button id="undo-btn" class="btn" type="button" disabled title="Undo (Cmd/Ctrl+Z or XR A)">↶ UNDO</button>
+        <button id="redo-btn" class="btn" type="button" disabled title="Redo (Cmd/Ctrl+Shift+Z or XR B)">↷ REDO</button>
+        <button id="menu-btn" class="btn" type="button" title="Object Menu / Stage System Menu (M or XR X)">MENU (M)</button>
+        <button id="panic-btn" class="btn" type="button" title="Panic: Reset all DSP voices &amp; delay/reverb buffers">PANIC</button>
+        <span id="sab-badge" class="badge">SAB</span>
+        <span id="scc-badge" class="badge badge-info">DAG 32-SMP</span>
+      </div>
+
+      <div class="hud-group">
+        <button id="palette-btn" class="btn" type="button">PALETTE (TAB)</button>
+        <button id="cables-btn" class="btn" type="button">CABLES: SOLID (H)</button>
+        <button id="add-rack-btn" class="btn" type="button">+ 7U RACK</button>
+        <button id="grab-btn" class="btn" type="button">MOVE / SNAP: OFF</button>
+        <button id="lock-btn" class="btn" type="button">PERFORM LOCK: OFF</button>
+        <button id="feedback-btn" class="btn" type="button">1-SAMPLE FM: OFF</button>
+        <button id="paint-btn" class="btn" type="button">PAINT</button>
+        <div id="palette-bar" class="palette-bar"></div>
+        <button id="rack-btn" class="btn" type="button">+ MODULE (19)</button>
+        <button id="sdk-btn" class="btn" type="button">SDK / FAUST</button>
+        <button id="mxr-btn" class="btn" type="button">.MXR JSON</button>
+      </div>
+    </header>
+
+    <div class="hud-bottom-left">
+      <div class="hud-row">
+        <button class="btn cam-btn" data-cam="stage" type="button">STAGE</button>
+        <button class="btn cam-btn" data-cam="groove_seq" type="button">16X4 SEQ</button>
+        <button class="btn cam-btn" data-cam="synth_rack" type="button">SYNTH 7U</button>
+        <button class="btn cam-btn" data-cam="speakers" type="button">SPEAKERS 3D</button>
+        <button class="btn cam-btn" data-cam="morph_orb" type="button">MORPH ORB</button>
+      </div>
+      <div class="hud-row">
+        <button id="ascend-btn" class="btn" type="button">▲ ASCEND (E)</button>
+        <button id="descend-btn" class="btn" type="button">▼ DESCEND (Q)</button>
+        <span id="status-readout" class="badge badge-info">CLICK/DRAG SOCKET PATCH · ALT+DRAG RELOCATE · M: MENU · CMD+Z: UNDO</span>
+      </div>
+    </div>
+
+    <div class="hud-bottom-right">
+      <div class="vu-mini">
+        <span id="step-readout" class="mono">STEP 01</span>
+        <div id="vu-l" class="vu-strip"></div>
+        <div id="vu-r" class="vu-strip"></div>
+        <span id="rms-readout" class="mono">-INF DB</span>
+      </div>
+    </div>
+
+    <aside id="catalog-drawer" class="drawer hidden">
+      <div class="drawer-hdr">
+        <span>ADD HARDWARE MODULE</span>
+        <button id="catalog-close" class="btn" type="button">CLOSE</button>
+      </div>
+      <div id="catalog-list" class="catalog-list"></div>
+    </aside>
+
+    <aside id="sdk-drawer" class="drawer hidden">
+      <div class="drawer-hdr">
+        <span>PLUGIN ABI (.WASM) &amp; FAUST (.DSP)</span>
+        <button id="sdk-close" class="btn" type="button">CLOSE</button>
+      </div>
+      <div class="sdk-actions">
+        <button id="load-wavefolder-btn" class="btn btn-primary" type="button">LOAD WAVEFOLDER.WASM</button>
+        <button id="compile-faust-btn" class="btn btn-primary" type="button">COMPILE FAUST .DSP</button>
+      </div>
+      <textarea id="faust-code" spellcheck="false">declare name "FaustDrive";
+import("stdfaust.lib");
+drive = hslider("DRIVE", 3.2, 1.0, 12.0, 0.01);
+tone = hslider("TONE", 2400, 180, 9000, 1);
+process = *(drive) : ma.tanh : fi.lowpass(2, tone);</textarea>
+      <div id="sdk-log" class="mono badge badge-info">READY</div>
+    </aside>
+
+    <aside id="mxr-drawer" class="drawer hidden">
+      <div class="drawer-hdr">
+        <span>.MXR SCENE v1.0.0</span>
+        <div class="hud-group">
+          <button id="mxr-export-btn" class="btn" type="button">EXPORT LIVE</button>
+          <button id="mxr-apply-btn" class="btn btn-primary" type="button">RELOAD</button>
+          <button id="mxr-close" class="btn" type="button">CLOSE</button>
+        </div>
+      </div>
+      <textarea id="mxr-textarea" spellcheck="false"></textarea>
+    </aside>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,1226 @@
+import * as THREE from 'three';
+import {
+  STUDIO_PALETTE_5,
+  getModuleDescriptor,
+  type ModuleDescriptor,
+  type MxrModuleNode,
+  type MxrRack,
+  type MxrScene
+} from '@modularxr/scene-schema';
+import type { MxPluginManifest } from '@modularxr/plugin-sdk';
+import { KitAssetLoader, type SharedKitMaterials } from '../assets/KitAssetLoader.js';
+import type { JackCandidateGlowState, JackWorldBinding } from '../cables/CableSystem3D.js';
+import {
+  createFerrofluidMaterial,
+  createLedCapMaterial,
+  createLedHaloMaterial
+} from '../shaders/materials.js';
+import {
+  FADER_STRIP_WIDTH_M,
+  HP_WIDTH_M,
+  PANEL_GAP_M,
+  ROW_HEIGHT_3U_M,
+  computeModulePanelLayout
+} from './PlacementSolver.js';
+
+export interface InteractiveControl3D {
+  nodeId: string;
+  nodeIndex: number;
+  paramId: string;
+  paramIndex: number;
+  label: string;
+  kind: 'dial' | 'fader' | 'led_button';
+  steps: number;
+  value: number;
+  defaultValue: number;
+  color: string;
+  hitMesh: THREE.Object3D;
+  formatValue?: (norm: number) => string;
+  updateVisual: (norm: number) => void;
+  setColor: (hex: string) => void;
+}
+
+export interface InteractiveStepPad3D {
+  nodeId: string;
+  nodeIndex: number;
+  row: number;
+  step: number;
+  state: number;
+  rowColor: string;
+  hitMesh: THREE.Object3D;
+  setState: (state: number, isPlayhead?: boolean) => void;
+}
+
+export interface MovableRack3D {
+  rackId: string;
+  group: THREE.Group;
+  hitMeshes: THREE.Object3D[];
+}
+
+export interface MovableModule3D {
+  nodeId: string;
+  typeId: string;
+  root: THREE.Group;
+  hitMesh: THREE.Object3D;
+}
+
+export interface SpatialInstrument3D {
+  nodeId: string;
+  nodeIndex: number;
+  typeId: 'SnapshotMorphOrb' | 'AirRibbonTheremin' | 'SpatialPercPads' | 'SpatialPanner3D';
+  root: THREE.Group;
+  hitMesh: THREE.Object3D;
+  update: (timeSec: number, portVoltages: Float32Array, normParams: Record<string, number>) => void;
+  setColor: (hex: string) => void;
+}
+
+function createOperationalLabelMesh(
+  text: string,
+  darkInk: boolean,
+  widthM = 0.068,
+  heightM = 0.017
+): THREE.Mesh {
+  let tex: THREE.CanvasTexture | null = null;
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, 256, 64);
+    ctx.fillStyle = darkInk ? '#12161E' : '#EEF2F8';
+    ctx.font = '800 28px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 128, 34);
+    tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+  }
+
+  const geom = new THREE.PlaneGeometry(widthM, heightM);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false
+  });
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.name = `label_${text}`;
+  return mesh;
+}
+
+function makeFlatArcGeometry(rIn: number, rOut: number, startAng: number, endAng: number, segs = 24): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const idx: number[] = [];
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const a = startAng + (endAng - startAng) * t;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    pos.push(ca * rIn, sa * rIn, 0, ca * rOut, sa * rOut, 0);
+  }
+  for (let i = 0; i < segs; i++) {
+    const b = i * 2;
+    idx.push(b, b + 2, b + 3, b, b + 3, b + 1);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geom.setIndex(idx);
+  return geom;
+}
+
+function descriptorFromManifest(manifest: MxPluginManifest): ModuleDescriptor {
+  return {
+    typeId: manifest.moduleTypeId,
+    title: manifest.panelTitle,
+    description: `${manifest.panelTitle} plugin module (${manifest.hpWidth}HP).`,
+    hp: manifest.hpWidth,
+    category: 'core',
+    isSpatial: manifest.hpWidth === 0,
+    panelFinish: 'satin_silver',
+    ports: manifest.ports.map((p) => ({
+      id: p.id,
+      label: p.label,
+      direction: p.direction,
+      signalHint: p.signalHint
+    })),
+    params: manifest.params.map((p) => ({
+      id: p.id,
+      label: p.label,
+      kind: p.controlKind,
+      defaultNorm: p.defaultValue,
+      ...(p.primary ? { primary: true } : {}),
+      ...(p.stepCount ? { steps: p.stepCount } : {})
+    }))
+  };
+}
+
+export class ModuleBuilder3D {
+  readonly stageRoot = new THREE.Group();
+  readonly controls: InteractiveControl3D[] = [];
+  readonly controlsByKey = new Map<string, InteractiveControl3D>();
+  readonly stepPads: InteractiveStepPad3D[] = [];
+  readonly stepPadsByKey = new Map<string, InteractiveStepPad3D>();
+  readonly stepPadsByNode = new Map<string, InteractiveStepPad3D[]>();
+  readonly jackMap = new Map<string, JackWorldBinding>();
+  readonly jacksList: JackWorldBinding[] = [];
+  readonly spatialInstruments: SpatialInstrument3D[] = [];
+  readonly movableRacks = new Map<string, MovableRack3D>();
+  readonly rackGrabMeshes: THREE.Object3D[] = [];
+  readonly rackBodyMeshes: THREE.Object3D[] = [];
+  readonly movableModules = new Map<string, MovableModule3D>();
+  readonly moduleGrabMeshes: THREE.Object3D[] = [];
+  readonly speakers: Array<{ nodeId: string; cone: THREE.Object3D; root: THREE.Object3D }> = [];
+  readonly seqNodes: Array<{ nodeId: string; nodeIndex: number }> = [];
+  readonly vuLadders: Array<{
+    segmentsL: THREE.MeshBasicMaterial[];
+    segmentsR: THREE.MeshBasicMaterial[];
+  }> = [];
+
+  private readonly rowHeightM = ROW_HEIGHT_3U_M;
+  private readonly hpWidthM = HP_WIDTH_M;
+
+  constructor(
+    private readonly kit: KitAssetLoader,
+    private readonly mats: SharedKitMaterials
+  ) {
+    this.stageRoot.name = 'modularxr_rack_and_stage';
+  }
+
+  private clearStage(): void {
+    this.controls.length = 0;
+    this.controlsByKey.clear();
+    this.stepPads.length = 0;
+    this.stepPadsByKey.clear();
+    this.stepPadsByNode.clear();
+    this.jackMap.clear();
+    this.jacksList.length = 0;
+    this.spatialInstruments.length = 0;
+    this.movableRacks.clear();
+    this.rackGrabMeshes.length = 0;
+    this.rackBodyMeshes.length = 0;
+    this.movableModules.clear();
+    this.moduleGrabMeshes.length = 0;
+    this.speakers.length = 0;
+    this.seqNodes.length = 0;
+    this.vuLadders.length = 0;
+    while (this.stageRoot.children.length > 0) {
+      this.stageRoot.remove(this.stageRoot.children[0]!);
+    }
+  }
+
+  private buildRackCase(rack: MxrRack): MovableRack3D {
+    const rackGroup = new THREE.Group();
+    rackGroup.name = `rack_${rack.id}`;
+    rackGroup.position.set(rack.position[0], rack.position[1], rack.position[2]);
+    rackGroup.rotation.set(rack.rotation[0], rack.rotation[1], rack.rotation[2]);
+
+    const rackWidthM = rack.hpWidth * this.hpWidthM;
+    const boat = this.kit.createMesh('01_case_7u_ribbed.glb', 'boat_body', this.mats.chassisDark);
+    const rails = this.kit.createMesh('01_case_7u_ribbed.glb', 'rails', this.mats.stainlessMachined);
+    boat.scale.set(rackWidthM, 1.0, 1.0);
+    rails.scale.set(rackWidthM, 1.0, 1.0);
+    boat.userData = { rackBodyId: rack.id };
+    rails.userData = { rackBodyId: rack.id };
+    rackGroup.add(boat, rails);
+
+    const hitMeshes: THREE.Object3D[] = [];
+    for (const side of [-1, 1] as const) {
+      const earGroup = new THREE.Group();
+      earGroup.position.set(side * (rackWidthM * 0.5 + 0.012), 0, 0);
+      if (side < 0) earGroup.rotation.z = Math.PI;
+      const earPlate = this.kit.createMesh('14_rack_ear_handle.glb', 'ear_plate', this.mats.chassisDark);
+      const handle = this.kit.createMesh('14_rack_ear_handle.glb', 'grab_handle', this.mats.stainlessMachined);
+      earPlate.userData = { rackGrabId: rack.id };
+      handle.userData = { rackGrabId: rack.id };
+      earGroup.add(earPlate, handle);
+      rackGroup.add(earGroup);
+      hitMeshes.push(earPlate, handle);
+    }
+
+    const titleMesh = createOperationalLabelMesh(rack.title, false, 0.22, 0.02);
+    titleMesh.position.set(0, this.rowHeightM * 0.5 + 0.014, 0.008);
+    titleMesh.userData = { rackBodyId: rack.id };
+    rackGroup.add(titleMesh);
+
+    this.stageRoot.add(rackGroup);
+    const entry: MovableRack3D = { rackId: rack.id, group: rackGroup, hitMeshes };
+    this.movableRacks.set(rack.id, entry);
+    this.rackGrabMeshes.push(...hitMeshes);
+    this.rackBodyMeshes.push(boat, rails, titleMesh);
+    return entry;
+  }
+
+  rebuildScene(
+    scene: MxrScene,
+    customManifests: ReadonlyMap<string, MxPluginManifest>
+  ): void {
+    this.clearStage();
+
+    const racksList: MxrRack[] =
+      scene.racks && scene.racks.length > 0
+        ? scene.racks
+        : [
+            {
+              id: 'rack_default',
+              title: 'STUDIO 7U CASE',
+              hpWidth: 104,
+              position: [0, 1.24, -0.36],
+              rotation: [-0.22, 0, 0]
+            }
+          ];
+
+    for (const rack of racksList) {
+      this.buildRackCase(rack);
+    }
+
+    const nodeIndexLookup = new Map<string, number>();
+    scene.modules.forEach((m, idx) => nodeIndexLookup.set(m.id, idx));
+
+    const legacyRackMods = scene.modules.filter((m) => {
+      const d = getModuleDescriptor(m.typeId) ?? (customManifests.get(m.typeId) ? descriptorFromManifest(customManifests.get(m.typeId)!) : undefined);
+      return d && !d.isSpatial && m.rackId === undefined;
+    });
+    let legacyCursorX = -Math.min(0.42, (racksList[0]!.hpWidth * this.hpWidthM) * 0.44);
+
+    for (const mod of scene.modules) {
+      const desc =
+        getModuleDescriptor(mod.typeId) ??
+        (customManifests.get(mod.typeId) ? descriptorFromManifest(customManifests.get(mod.typeId)!) : undefined);
+      if (!desc) continue;
+      const nIdx = nodeIndexLookup.get(mod.id) ?? 0;
+
+      if (mod.typeId === 'MonitorSpeaker3D') {
+        const spkGroup = this.buildMonitorSpeaker3D(mod, nIdx, desc);
+        this.stageRoot.add(spkGroup);
+        continue;
+      }
+
+      if (desc.isSpatial) {
+        const spatial = this.buildSpatialInstrument(mod, nIdx, desc);
+        if (spatial) {
+          this.stageRoot.add(spatial.root);
+          this.spatialInstruments.push(spatial);
+          this.movableModules.set(mod.id, { nodeId: mod.id, typeId: mod.typeId, root: spatial.root, hitMesh: spatial.hitMesh });
+          this.moduleGrabMeshes.push(spatial.hitMesh);
+        }
+        continue;
+      }
+
+      const hp = Math.max(8, desc.hp);
+      const panelW = hp * this.hpWidthM - PANEL_GAP_M;
+      const modGroup = this.buildRackModule(mod, nIdx, desc, panelW);
+
+      const targetRack = mod.rackId
+        ? this.movableRacks.get(mod.rackId)
+        : mod.rackId === undefined
+          ? this.movableRacks.get(racksList[0]!.id)
+          : undefined;
+
+      if (targetRack) {
+        let sx = mod.slotX;
+        if (sx === undefined && legacyRackMods.includes(mod)) {
+          sx = legacyCursorX + panelW * 0.5;
+          legacyCursorX += panelW + PANEL_GAP_M;
+        }
+        modGroup.position.set(sx ?? 0, 0, 0.008);
+        targetRack.group.add(modGroup);
+      } else {
+        modGroup.position.set(mod.position[0], mod.position[1], mod.position[2]);
+        const r = mod.rotation ?? [0, 0, 0];
+        modGroup.rotation.set(r[0], r[1], r[2]);
+        this.stageRoot.add(modGroup);
+      }
+    }
+  }
+
+  private addModuleGrabHeader(group: THREE.Group, mod: MxrModuleNode, panelW: number): void {
+    const grabBar = new THREE.Mesh(
+      new THREE.PlaneGeometry(Math.max(0.04, panelW * 0.88), 0.022),
+      new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+        transparent: true,
+        opacity: 0.0,
+        depthWrite: false
+      })
+    );
+    grabBar.position.set(0, this.rowHeightM * 0.5 - 0.014, 0.0086);
+    grabBar.userData = { moduleGrabId: mod.id };
+    group.add(grabBar);
+    this.movableModules.set(mod.id, {
+      nodeId: mod.id,
+      typeId: mod.typeId,
+      root: group,
+      hitMesh: grabBar
+    });
+    this.moduleGrabMeshes.push(grabBar);
+  }
+
+  private buildRackModule(
+    mod: MxrModuleNode,
+    nodeIndex: number,
+    desc: ModuleDescriptor,
+    panelW: number
+  ): THREE.Group {
+    const group = new THREE.Group();
+    group.name = `module_${mod.id}`;
+    const darkInk = mod.panelFinish === 'satin_silver';
+    const panelMat = darkInk ? this.mats.satinSilverPanel : this.mats.matteBlackPanel;
+
+    const layout = computeModulePanelLayout(desc, panelW);
+
+    // Render solid faceplate strips (or full-width faceplate when no faders)
+    for (const sStrip of layout.solidStrips) {
+      const panelMesh = this.kit.createMesh('02_panel_solid_chamfer.glb', 'panel', panelMat);
+      panelMesh.scale.set(sStrip.width, 1.0, 1.0);
+      panelMesh.position.x = sStrip.x;
+      group.add(panelMesh);
+    }
+
+    const corners: [number, number][] = [
+      [-panelW * 0.5 + 0.009, this.rowHeightM * 0.5 - 0.009],
+      [panelW * 0.5 - 0.009, this.rowHeightM * 0.5 - 0.009],
+      [-panelW * 0.5 + 0.009, -this.rowHeightM * 0.5 + 0.009],
+      [panelW * 0.5 - 0.009, -this.rowHeightM * 0.5 + 0.009]
+    ];
+    for (const [sx, sy] of corners) {
+      const screw = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'm3_screw', this.mats.stainlessMachined);
+      screw.position.set(sx, sy, 0.0041);
+      group.add(screw);
+    }
+
+    const titleMesh = createOperationalLabelMesh(mod.title ?? desc.title, darkInk, Math.min(0.14, panelW * 0.78), 0.015);
+    titleMesh.position.set(0, this.rowHeightM * 0.5 - 0.013, 0.0052);
+    group.add(titleMesh);
+    this.addModuleGrabHeader(group, mod, panelW);
+
+    if (mod.typeId === 'MatrixSeq16x4') {
+      this.populateMatrixSeq16x4(group, mod, nodeIndex, desc, darkInk);
+      return group;
+    }
+
+    // Mount true through-hole slotted fader columns + traveling steel tangs
+    for (const fStrip of layout.faderStrips) {
+      const p = desc.params[fStrip.paramIndex]!;
+      const val = mod.params[p.id] ?? p.defaultNorm;
+      const colHex = mod.controlColors?.[p.id] ?? mod.accentColor;
+      const ctrl = this.mountFaderColumn(
+        group,
+        mod.id,
+        nodeIndex,
+        p.id,
+        fStrip.paramIndex,
+        p.label,
+        panelMat,
+        darkInk,
+        fStrip.x,
+        fStrip.stripW,
+        val,
+        colHex,
+        p.formatValue
+      );
+      this.controls.push(ctrl);
+      this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    }
+
+    // Mount all dials, buttons, and jacks at collision-audited coordinates
+    for (const el of layout.elements) {
+      if (el.kind === 'fader') continue;
+      if (el.kind === 'jack') {
+        const pt = desc.ports.find((x) => x.id === el.id)!;
+        this.mountJack(group, mod.id, nodeIndex, desc, pt.id, pt.direction, el.x, el.y, 0.0042);
+        continue;
+      }
+
+      const pIdx = desc.params.findIndex((x) => x.id === el.id);
+      const p = desc.params[pIdx]!;
+      const val = mod.params[p.id] ?? p.defaultNorm;
+      const colHex = mod.controlColors?.[p.id] ?? mod.accentColor;
+
+      const ctrl =
+        el.kind === 'dial'
+          ? this.mountDial(
+              group,
+              mod.id,
+              nodeIndex,
+              p.id,
+              pIdx,
+              p.label,
+              darkInk,
+              el.x,
+              el.y,
+              val,
+              colHex,
+              Boolean(p.primary),
+              el.scale,
+              p.formatValue,
+              0.0042
+            )
+          : this.mountLedButton(
+              group,
+              mod.id,
+              nodeIndex,
+              p.id,
+              pIdx,
+              p.label,
+              darkInk,
+              el.x,
+              el.y,
+              val,
+              p.steps ?? 2,
+              colHex,
+              p.stateLabels,
+              el.scale,
+              0.0042
+            );
+      this.controls.push(ctrl);
+      this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    }
+
+    // Center VU ladder in dedicated gap between left/right dial columns on StereoDelayReverb
+    if (mod.typeId === 'StereoDelayReverb') {
+      this.mountVuLadder(group, 0.0, 0.038, 0.0044, 0.42);
+    }
+
+    return group;
+  }
+
+  private populateMatrixSeq16x4(
+    group: THREE.Group,
+    mod: MxrModuleNode,
+    nodeIndex: number,
+    desc: ModuleDescriptor,
+    darkInk: boolean
+  ): void {
+    this.seqNodes.push({ nodeId: mod.id, nodeIndex });
+
+    const chainTag = mod.seqSerialNextId
+      ? 'SERIAL 16XN ->'
+      : mod.seqParallelSyncId
+        ? 'PARALLEL SYNC'
+        : '16X4 MATRIX';
+    const chainLbl = createOperationalLabelMesh(chainTag, darkInk, 0.088, 0.012);
+    chainLbl.position.set(0.104, 0.098, 0.0052);
+    group.add(chainLbl);
+
+    const dialXs = [-0.118, -0.056, 0.006, 0.068];
+    const dialIds = ['swing', 'gate_len', 'transpose', 'accent'];
+    dialIds.forEach((pid, i) => {
+      const pIdx = desc.params.findIndex((p) => p.id === pid);
+      const p = desc.params[pIdx]!;
+      const ctrl = this.mountDial(
+        group,
+        mod.id,
+        nodeIndex,
+        p.id,
+        pIdx,
+        p.label,
+        darkInk,
+        dialXs[i]!,
+        0.072,
+        mod.params[p.id] ?? p.defaultNorm,
+        mod.accentColor,
+        false,
+        0.64,
+        p.formatValue,
+        0.0042
+      );
+      this.controls.push(ctrl);
+      this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    });
+
+    const btnXs = [0.114, 0.140];
+    const btnIds = ['run', 'preset'];
+    btnIds.forEach((pid, i) => {
+      const pIdx = desc.params.findIndex((p) => p.id === pid);
+      const p = desc.params[pIdx]!;
+      const ctrl = this.mountLedButton(
+        group,
+        mod.id,
+        nodeIndex,
+        p.id,
+        pIdx,
+        p.label,
+        darkInk,
+        btnXs[i]!,
+        0.072,
+        mod.params[p.id] ?? p.defaultNorm,
+        p.steps ?? 2,
+        mod.accentColor,
+        p.stateLabels,
+        0.78,
+        0.0042
+      );
+      this.controls.push(ctrl);
+      this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    });
+
+    const rowColors = [
+      STUDIO_PALETTE_5[1].hex,
+      STUDIO_PALETTE_5[2].hex,
+      STUDIO_PALETTE_5[4].hex,
+      STUDIO_PALETTE_5[0].hex
+    ];
+    const rowYs = [0.024, 0.003, -0.018, -0.039];
+    const padsForNode: InteractiveStepPad3D[] = [];
+
+    for (let r = 0; r < 4; r++) {
+      const rowColor = rowColors[r]!;
+      const ry = rowYs[r]!;
+      for (let s = 0; s < 16; s++) {
+        const sx = -0.135 + s * 0.018;
+        const padGroup = new THREE.Group();
+        padGroup.position.set(sx, ry, 0.0042);
+        padGroup.scale.set(0.72, 0.72, 0.80);
+
+        const initState = mod.seqCells?.[r]?.[s] ?? 0;
+        const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
+        const capMat = createLedCapMaterial(rowColor, initState >= 2 ? 1.0 : initState === 1 ? 0.65 : 0.0);
+        const cap = this.kit.createMesh('07_led_chiclet_bezel.glb', 'frosted_cap', capMat);
+        cap.userData = { seqPadKey: `${mod.id}:${r}:${s}` };
+
+        padGroup.add(well, cap);
+        group.add(padGroup);
+
+        let curState = initState;
+        const pad: InteractiveStepPad3D = {
+          nodeId: mod.id,
+          nodeIndex,
+          row: r,
+          step: s,
+          state: curState,
+          rowColor,
+          hitMesh: cap,
+          setState: (nextState: number, isPlayhead = false) => {
+            curState = nextState;
+            pad.state = nextState;
+            const col = nextState === 0 && isPlayhead ? '#F8FAFC' : rowColor;
+            const lit = isPlayhead ? 1.0 : nextState >= 2 ? 1.0 : nextState === 1 ? 0.62 : 0.0;
+            capMat.uniforms.uColor!.value.set(col);
+            capMat.uniforms.uLit!.value = lit;
+            cap.position.z = nextState > 0 ? -0.001 : 0.0;
+          }
+        };
+        this.stepPads.push(pad);
+        this.stepPadsByKey.set(`${mod.id}:${r}:${s}`, pad);
+        padsForNode.push(pad);
+      }
+    }
+    this.stepPadsByNode.set(mod.id, padsForNode);
+
+    desc.ports.forEach((pt, pi) => {
+      const jx = -0.126 + pi * 0.036;
+      this.mountJack(group, mod.id, nodeIndex, desc, pt.id, pt.direction, jx, -0.078, 0.0042);
+    });
+  }
+
+  private buildMonitorSpeaker3D(
+    mod: MxrModuleNode,
+    nodeIndex: number,
+    desc: ModuleDescriptor
+  ): THREE.Group {
+    const group = new THREE.Group();
+    group.name = `speaker_${mod.id}`;
+    group.position.set(mod.position[0], mod.position[1], mod.position[2]);
+    const rot = mod.rotation ?? [0, 0, 0];
+    group.rotation.set(rot[0], rot[1], rot[2]);
+
+    const cab = this.kit.createMesh('13_studio_monitor_speaker.glb', 'cabinet_body', this.mats.speakerCabinet);
+    const baffle = this.kit.createMesh('13_studio_monitor_speaker.glb', 'baffle_front', this.mats.matteBlackPanel);
+    const rim = this.kit.createMesh('13_studio_monitor_speaker.glb', 'woofer_rim', this.mats.stainlessMachined);
+    const cone = this.kit.createMesh('13_studio_monitor_speaker.glb', 'woofer_cone', this.mats.speakerCone);
+    const tweeter = this.kit.createMesh('13_studio_monitor_speaker.glb', 'tweeter_waveguide', this.mats.stainlessMachined);
+
+    cab.userData = { moduleGrabId: mod.id };
+    baffle.userData = { moduleGrabId: mod.id };
+    this.movableModules.set(mod.id, { nodeId: mod.id, typeId: mod.typeId, root: group, hitMesh: cab });
+    this.moduleGrabMeshes.push(cab, baffle);
+
+    const lbl = createOperationalLabelMesh(mod.title ?? mod.id.toUpperCase(), false, 0.12, 0.015);
+    lbl.position.set(0, 0.152, 0.009);
+    group.add(cab, baffle, rim, cone, tweeter, lbl);
+
+    // Woofer bottom edge is at y = +0.006 - 0.0665 = -0.0605; controls sit cleanly at y = -0.102 (25mm gap!)
+    desc.params.forEach((p, i) => {
+      const bx = -0.058 + i * 0.058;
+      const val = mod.params[p.id] ?? p.defaultNorm;
+      const ctrl =
+        p.kind === 'led_button'
+          ? this.mountLedButton(group, mod.id, nodeIndex, p.id, i, p.label, false, bx, -0.102, val, p.steps ?? 2, mod.accentColor, p.stateLabels, 0.78, 0.0085)
+          : this.mountDial(group, mod.id, nodeIndex, p.id, i, p.label, false, bx, -0.100, val, mod.accentColor, false, 0.62, p.formatValue, 0.0085);
+      this.controls.push(ctrl);
+      this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    });
+
+    desc.ports.forEach((pt, pi) => {
+      const jx = -0.054 + pi * 0.036;
+      this.mountJack(group, mod.id, nodeIndex, desc, pt.id, pt.direction, jx, -0.146, 0.0085);
+    });
+
+    this.speakers.push({ nodeId: mod.id, cone, root: group });
+    return group;
+  }
+
+  private mountVuLadder(parent: THREE.Group, x: number, y: number, z: number, scale = 0.65): void {
+    const vuGroup = new THREE.Group();
+    vuGroup.position.set(x, y, z);
+    vuGroup.scale.set(scale, scale, scale);
+    vuGroup.add(this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_bezel', this.mats.recessedWell));
+    const segsL: THREE.MeshBasicMaterial[] = [];
+    const segsR: THREE.MeshBasicMaterial[] = [];
+    for (let s = 0; s < 12; s++) {
+      const sy = -0.05 + s * 0.0091;
+      const mL = new THREE.MeshBasicMaterial({ color: '#171b22' });
+      const mR = new THREE.MeshBasicMaterial({ color: '#171b22' });
+      const meshL = this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_seg', mL);
+      meshL.position.set(-0.0095, sy, 0.003);
+      const meshR = this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_seg', mR);
+      meshR.position.set(0.0095, sy, 0.003);
+      vuGroup.add(meshL, meshR);
+      segsL.push(mL);
+      segsR.push(mR);
+    }
+    parent.add(vuGroup);
+    this.vuLadders.push({ segmentsL: segsL, segmentsR: segsR });
+  }
+
+  private mountJack(
+    parent: THREE.Group,
+    nodeId: string,
+    nodeIndex: number,
+    desc: ModuleDescriptor,
+    portId: string,
+    direction: 'input' | 'output',
+    x: number,
+    y: number,
+    z: number
+  ): void {
+    const jackGroup = new THREE.Group();
+    jackGroup.position.set(x, y, z);
+    const nut = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hex_nut', this.mats.stainlessMachined);
+    const collar = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'collar', this.mats.stainlessMachined);
+
+    // Per-socket inner tunnel wall material: dark machined sleeve when idle, illuminated by internal LED when active!
+    const boreWallMat = new THREE.MeshStandardMaterial({
+      color: '#1A202B',
+      emissive: '#000000',
+      emissiveIntensity: 0.0,
+      metalness: 0.68,
+      roughness: 0.38,
+      vertexColors: true
+    });
+    const bore = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hollow_bore', boreWallMat);
+
+    // Deep internal SMD LED lens at bottom of socket hole (pitch dark #020305 when off, glowing core when candidate!)
+    const boreLedMat = new THREE.MeshStandardMaterial({
+      color: '#020305',
+      emissive: '#000000',
+      emissiveIntensity: 0.0,
+      roughness: 0.25,
+      metalness: 0.1
+    });
+    const boreLed = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'bore_led', boreLedMat);
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: direction === 'output' ? STUDIO_PALETTE_5[1].hex : STUDIO_PALETTE_5[0].hex
+    });
+    const ringMesh = new THREE.Mesh(makeFlatArcGeometry(0.0102, 0.0120, 0, Math.PI * 2, 18), ringMat);
+    ringMesh.position.z = 0.0006;
+
+    // Subtle bore-mouth light spill emerging out of the 3.5mm hole when internal LED turns on
+    const glowMat = createLedHaloMaterial('#2ED573', 0.0);
+    const glowHalo = new THREE.Mesh(new THREE.PlaneGeometry(0.026, 0.026), glowMat);
+    glowHalo.position.z = 0.0088;
+    glowHalo.visible = false;
+    glowHalo.renderOrder = 18;
+
+    // Full 26mm invisible raycast pad covering center bore + collar + nut (colorWrite: false so hole stays 100% crisp)
+    const hitDiskMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const hitDisk = new THREE.Mesh(new THREE.PlaneGeometry(0.026, 0.026), hitDiskMat);
+    hitDisk.position.z = 0.0096;
+
+    const jackKey = `${nodeId}.${portId}`;
+    nut.userData = { jackKey };
+    collar.userData = { jackKey };
+    bore.userData = { jackKey };
+    boreLed.userData = { jackKey };
+    hitDisk.userData = { jackKey };
+
+    jackGroup.add(nut, collar, bore, boreLed, ringMesh, glowHalo, hitDisk);
+
+    const dirIdx = desc.ports
+      .filter((xpt) => xpt.direction === direction)
+      .findIndex((xpt) => xpt.id === portId);
+
+    const binding: JackWorldBinding = {
+      nodeId,
+      portId,
+      direction,
+      nodeIndex,
+      portIndex: Math.max(0, dirIdx),
+      mesh: hitDisk,
+      getWorldTransform: (posOut, normOut) => {
+        jackGroup.updateWorldMatrix(true, false);
+        posOut.set(0, 0, 0.0032).applyMatrix4(jackGroup.matrixWorld);
+        normOut.set(0, 0, 1).transformDirection(jackGroup.matrixWorld).normalize();
+      },
+      setCandidateHighlight: (state: JackCandidateGlowState) => {
+        if (state === 'off') {
+          boreLedMat.color.set('#020305');
+          boreLedMat.emissive.set('#000000');
+          boreLedMat.emissiveIntensity = 0.0;
+          boreWallMat.emissive.set('#000000');
+          boreWallMat.emissiveIntensity = 0.0;
+          glowHalo.visible = false;
+          glowMat.uniforms.uLit!.value = 0.0;
+          glowHalo.scale.set(1, 1, 1);
+          return;
+        }
+        const hex = state === 'snapped' ? '#38E8DF' : state === 'replace' ? '#FFA502' : '#2ED573';
+        const intensity = state === 'snapped' ? 3.2 : 2.2;
+        boreLedMat.color.set('#FFFFFF');
+        boreLedMat.emissive.set(hex);
+        boreLedMat.emissiveIntensity = intensity;
+        // Inner bore metal cylinder reflects the internal LED light upward out of the hole!
+        boreWallMat.emissive.set(hex);
+        boreWallMat.emissiveIntensity = state === 'snapped' ? 1.35 : 0.85;
+        glowHalo.visible = true;
+        glowMat.uniforms.uColor!.value.set(hex);
+        glowMat.uniforms.uLit!.value = state === 'snapped' ? 1.0 : 0.72;
+        glowHalo.scale.set(state === 'snapped' ? 1.25 : 1.0, state === 'snapped' ? 1.25 : 1.0, 1.0);
+      }
+    };
+    this.jackMap.set(jackKey, binding);
+    this.jacksList.push(binding);
+    parent.add(jackGroup);
+  }
+
+  private mountDial(
+    parent: THREE.Group,
+    nodeId: string,
+    nodeIndex: number,
+    paramId: string,
+    paramIndex: number,
+    label: string,
+    darkInk: boolean,
+    x: number,
+    y: number,
+    initial: number,
+    colorHex: string,
+    primary: boolean,
+    scale = 1.0,
+    formatValue?: (norm: number) => string,
+    zOffset = 0.0042
+  ): InteractiveControl3D {
+    const kitName = primary ? '04_dial_scalloped_10flute.glb' : '05_knob_knurled_pot.glb';
+    const root = new THREE.Group();
+    root.position.set(x, y, zOffset);
+    root.scale.set(scale, scale, scale);
+
+    const shaft = this.kit.createMesh(kitName, 'pot_shaft', this.mats.darkShaft);
+    const body = this.kit.createMesh(kitName, primary ? 'dial_body' : 'knob_body', this.mats.knurledBody);
+    const rim = this.kit.createMesh(kitName, 'chamfer_rim', this.mats.stainlessMachined);
+    const capMat = new THREE.MeshStandardMaterial({
+      color: '#232833',
+      roughness: 0.42,
+      metalness: 0.25,
+      vertexColors: true
+    });
+    const cap = this.kit.createMesh(kitName, primary ? 'dial_cap' : 'knob_cap', capMat);
+    const ptrMat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const ptr = this.kit.createMesh(kitName, 'pointer', ptrMat);
+    const ao = this.kit.createMesh(kitName, 'ao_skirt', this.mats.recessedWell);
+
+    const spinGroup = new THREE.Group();
+    spinGroup.add(body, rim, cap, ptr);
+
+    const arcMat = new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide });
+    const rBase = primary ? 0.0255 : 0.0195;
+    const arcMesh = new THREE.Mesh(
+      makeFlatArcGeometry(rBase, rBase + 0.0028, Math.PI * 1.25 - initial * Math.PI * 1.5, Math.PI * 1.25, 20),
+      arcMat
+    );
+    arcMesh.position.z = 0.0008;
+
+    const lbl = createOperationalLabelMesh(label, darkInk, 0.052, 0.013);
+    lbl.position.set(0, primary ? -0.032 : -0.026, 0.0010);
+
+    body.userData = { controlKey: `${nodeId}.${paramId}` };
+    cap.userData = { controlKey: `${nodeId}.${paramId}` };
+    rim.userData = { controlKey: `${nodeId}.${paramId}` };
+
+    root.add(ao, shaft, spinGroup, arcMesh, lbl);
+    parent.add(root);
+
+    let currentColor = colorHex;
+    const updateVisual = (norm: number) => {
+      const start = Math.PI * 1.25;
+      const cur = start - norm * Math.PI * 1.5;
+      spinGroup.rotation.z = -(norm - 0.5) * Math.PI * 1.5;
+      arcMesh.geometry.dispose();
+      arcMesh.geometry = makeFlatArcGeometry(rBase, rBase + 0.0028, cur, start, 20);
+    };
+    updateVisual(initial);
+
+    return {
+      nodeId,
+      nodeIndex,
+      paramId,
+      paramIndex,
+      label,
+      kind: 'dial',
+      steps: 0,
+      value: initial,
+      defaultValue: initial,
+      color: currentColor,
+      hitMesh: cap,
+      ...(formatValue ? { formatValue } : {}),
+      updateVisual,
+      setColor: (hex: string) => {
+        currentColor = hex;
+        ptrMat.color.set(hex);
+        arcMat.color.set(hex);
+      }
+    };
+  }
+
+  private mountFaderColumn(
+    parent: THREE.Group,
+    nodeId: string,
+    nodeIndex: number,
+    paramId: string,
+    paramIndex: number,
+    label: string,
+    panelMat: THREE.Material,
+    darkInk: boolean,
+    x: number,
+    stripW: number,
+    initial: number,
+    colorHex: string,
+    formatValue?: (norm: number) => string
+  ): InteractiveControl3D {
+    const colGroup = new THREE.Group();
+    colGroup.position.set(x, 0, 0);
+
+    // Flush 3U faceplate strip with TRUE through-hole slot + deep behind-panel pocket
+    const scaleX = stripW / FADER_STRIP_WIDTH_M;
+    const slotted = this.kit.createMesh('03_panel_slotted_fader.glb', 'slotted_plate', panelMat);
+    slotted.scale.set(scaleX, 1.0, 1.0);
+    const cavity = this.kit.createMesh('03_panel_slotted_fader.glb', 'cavity_well', this.mats.recessedWell);
+    const railMat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const rails = this.kit.createMesh('03_panel_slotted_fader.glb', 'led_rails', railMat);
+
+    const carriage = this.kit.createMesh('06_fader_tbar_tang.glb', 'carriage', this.mats.recessedWell);
+    const tang = this.kit.createMesh('06_fader_tbar_tang.glb', 'steel_tang', this.mats.stainlessMachined);
+    const tbar = this.kit.createMesh('06_fader_tbar_tang.glb', 'tbar_cap', this.mats.knurledBody);
+    const lineMat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const line = this.kit.createMesh('06_fader_tbar_tang.glb', 'center_line', lineMat);
+
+    const slider = new THREE.Group();
+    slider.add(carriage, tang, tbar, line);
+    tbar.userData = { controlKey: `${nodeId}.${paramId}` };
+
+    const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011);
+    lbl.position.set(0, -0.022, 0.0048);
+
+    colGroup.add(slotted, cavity, rails, slider, lbl);
+    parent.add(colGroup);
+
+    // Slot in 03_panel_slotted_fader.glb is centered at y = +0.026 with height 0.076m
+    const updateVisual = (norm: number) => {
+      slider.position.y = 0.026 + (norm - 0.5) * 0.058;
+    };
+    updateVisual(initial);
+
+    return {
+      nodeId,
+      nodeIndex,
+      paramId,
+      paramIndex,
+      label,
+      kind: 'fader',
+      steps: 0,
+      value: initial,
+      defaultValue: initial,
+      color: colorHex,
+      hitMesh: tbar,
+      ...(formatValue ? { formatValue } : {}),
+      updateVisual,
+      setColor: (hex: string) => {
+        railMat.color.set(hex);
+        lineMat.color.set(hex);
+      }
+    };
+  }
+
+  private mountLedButton(
+    parent: THREE.Group,
+    nodeId: string,
+    nodeIndex: number,
+    paramId: string,
+    paramIndex: number,
+    label: string,
+    darkInk: boolean,
+    x: number,
+    y: number,
+    initial: number,
+    steps: number,
+    colorHex: string,
+    stateLabels?: readonly string[],
+    scale = 1.0,
+    zOffset = 0.0042
+  ): InteractiveControl3D {
+    const btnGroup = new THREE.Group();
+    btnGroup.position.set(x, y, zOffset);
+    btnGroup.scale.set(scale, scale, scale);
+
+    const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
+    const stateIdx = Math.round(initial * (steps - 1));
+    const initLit = stateIdx > 0;
+    const stateColor =
+      steps > 2 && initLit
+        ? STUDIO_PALETTE_5[(stateIdx - 1) % STUDIO_PALETTE_5.length]!.hex
+        : colorHex;
+
+    const capMat = createLedCapMaterial(stateColor, initLit);
+    const cap = this.kit.createMesh('07_led_chiclet_bezel.glb', 'frosted_cap', capMat);
+    const haloMat = createLedHaloMaterial(stateColor, initLit);
+    const halo = new THREE.Mesh(new THREE.PlaneGeometry(0.052, 0.052), haloMat);
+    halo.position.z = 0.002;
+
+    const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011);
+    lbl.position.set(0, -0.016, 0.0015);
+
+    cap.userData = { controlKey: `${nodeId}.${paramId}` };
+    btnGroup.add(well, halo, cap, lbl);
+    parent.add(btnGroup);
+
+    let customHex = colorHex;
+    const updateVisual = (norm: number) => {
+      const idx = Math.round(norm * (steps - 1));
+      const lit = idx > 0;
+      const col =
+        steps > 2 && lit
+          ? STUDIO_PALETTE_5[(idx - 1) % STUDIO_PALETTE_5.length]!.hex
+          : customHex;
+      capMat.uniforms.uLit!.value = lit ? 1.0 : 0.0;
+      capMat.uniforms.uColor!.value.set(col);
+      haloMat.uniforms.uLit!.value = lit ? 1.0 : 0.0;
+      haloMat.uniforms.uColor!.value.set(col);
+      cap.position.z = lit ? -0.0012 : 0.0;
+    };
+
+    return {
+      nodeId,
+      nodeIndex,
+      paramId,
+      paramIndex,
+      label,
+      kind: 'led_button',
+      steps,
+      value: initial,
+      defaultValue: initial,
+      color: colorHex,
+      hitMesh: cap,
+      formatValue: (n) => {
+        const idx = Math.round(n * Math.max(1, steps - 1));
+        return stateLabels?.[idx] ?? `${idx + 1}/${steps}`;
+      },
+      updateVisual,
+      setColor: (hex: string) => {
+        customHex = hex;
+        updateVisual(initial);
+      }
+    };
+  }
+
+  private buildSpatialInstrument(
+    mod: MxrModuleNode,
+    nodeIndex: number,
+    desc: ModuleDescriptor
+  ): SpatialInstrument3D | null {
+    const root = new THREE.Group();
+    root.name = `spatial_${mod.id}`;
+    root.position.set(mod.position[0], mod.position[1], mod.position[2]);
+
+    const addJacks = (yBase: number) => {
+      desc.ports.forEach((pt, i) => {
+        const jx = (i - (desc.ports.length - 1) * 0.5) * 0.036;
+        this.mountJack(root, mod.id, nodeIndex, desc, pt.id, pt.direction, jx, yBase, 0.015);
+      });
+    };
+
+    if (mod.typeId === 'SnapshotMorphOrb') {
+      const outer = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'outer_ring', this.mats.stainlessMachined);
+      const mid = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'mid_ring', this.mats.darkShaft);
+      const inner = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'inner_ring', this.mats.stainlessMachined);
+      const ferroMat = createFerrofluidMaterial(STUDIO_PALETTE_5[0].hex, STUDIO_PALETTE_5[1].hex);
+      const core = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'ferro_core', ferroMat);
+      core.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02);
+      lbl.position.set(0, 0.14, 0);
+      root.add(outer, mid, inner, core, lbl);
+      addJacks(-0.14);
+
+      return {
+        nodeId: mod.id,
+        nodeIndex,
+        typeId: 'SnapshotMorphOrb',
+        root,
+        hitMesh: core,
+        update: (timeSec, _portV, normParams) => {
+          const ox = normParams.orb_x ?? 0.5;
+          const oy = normParams.orb_y ?? 0.5;
+          const oz = normParams.orb_z ?? 0.5;
+          outer.rotation.y = (ox - 0.5) * 1.4;
+          mid.rotation.x = (oy - 0.5) * 1.4;
+          inner.rotation.z = (oz - 0.5) * 1.4;
+          ferroMat.uniforms.uTime!.value = timeSec;
+          ferroMat.uniforms.uActivity!.value = 0.25 + (ox + oy + oz) * 0.25;
+        },
+        setColor: (hex: string) => {
+          ferroMat.uniforms.uColorA!.value.set(hex);
+        }
+      };
+    }
+
+    if (mod.typeId === 'AirRibbonTheremin') {
+      const arch = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'ribbon_arch', this.mats.stainlessMachined);
+      const anchors = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'ribbon_anchors', this.mats.matteBlackPanel);
+      const stripMat = new THREE.MeshStandardMaterial({
+        color: mod.accentColor,
+        emissive: mod.accentColor,
+        emissiveIntensity: 0.35,
+        roughness: 0.3,
+        metalness: 0.4,
+        vertexColors: true
+      });
+      const strip = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'ribbon_strip', stripMat);
+      strip.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02);
+      lbl.position.set(0, 0.068, 0);
+      root.add(arch, anchors, strip, lbl);
+      addJacks(-0.048);
+
+      return {
+        nodeId: mod.id,
+        nodeIndex,
+        typeId: 'AirRibbonTheremin',
+        root,
+        hitMesh: strip,
+        update: (timeSec) => {
+          root.position.y = mod.position[1] + Math.sin(timeSec * 1.4) * 0.008;
+        },
+        setColor: (hex: string) => {
+          stripMat.color.set(hex);
+          stripMat.emissive.set(hex);
+        }
+      };
+    }
+
+    if (mod.typeId === 'SpatialPercPads') {
+      const ring = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'perc_ring', this.mats.stainlessMachined);
+      const headMat = new THREE.MeshStandardMaterial({
+        color: '#1b2028',
+        emissive: mod.accentColor,
+        emissiveIntensity: 0.22,
+        roughness: 0.3,
+        metalness: 0.35,
+        vertexColors: true
+      });
+      const head = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'perc_head', headMat);
+      ring.rotation.x = -Math.PI * 0.35;
+      head.rotation.x = -Math.PI * 0.35;
+      head.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.12, 0.02);
+      lbl.position.set(0, 0.088, 0);
+      root.add(ring, head, lbl);
+      addJacks(-0.08);
+
+      return {
+        nodeId: mod.id,
+        nodeIndex,
+        typeId: 'SpatialPercPads',
+        root,
+        hitMesh: head,
+        update: (_timeSec, portVoltages) => {
+          const outV = Math.abs(portVoltages[nodeIndex * 8] ?? 0);
+          headMat.emissiveIntensity = 0.2 + Math.min(1.6, outV * 0.35);
+        },
+        setColor: (hex: string) => {
+          headMat.emissive.set(hex);
+        }
+      };
+    }
+
+    return null;
+  }
+
+  getSpeakerWorldPositions(): [THREE.Vector3?, THREE.Vector3?] {
+    const out: [THREE.Vector3?, THREE.Vector3?] = [];
+    if (this.speakers[0]) {
+      const v0 = new THREE.Vector3();
+      this.speakers[0].root.getWorldPosition(v0);
+      out[0] = v0;
+    }
+    if (this.speakers[1]) {
+      const v1 = new THREE.Vector3();
+      this.speakers[1].root.getWorldPosition(v1);
+      out[1] = v1;
+    }
+    return out;
+  }
+
+  updateTelemetry(
+    rmsL: number,
+    rmsR: number,
+    peakL: number,
+    peakR: number,
+    timeSec: number,
+    portVoltages: Float32Array,
+    scene: MxrScene
+  ): void {
+    const litL = Math.min(12, Math.floor(rmsL * 14));
+    const litR = Math.min(12, Math.floor(rmsR * 14));
+    const peakLIdx = Math.min(11, Math.floor(peakL * 12));
+    const peakRIdx = Math.min(11, Math.floor(peakR * 12));
+
+    for (const ladder of this.vuLadders) {
+      for (let s = 0; s < 12; s++) {
+        const segHex =
+          s < 7
+            ? STUDIO_PALETTE_5[3].hex
+            : s < 10
+              ? STUDIO_PALETTE_5[2].hex
+              : STUDIO_PALETTE_5[1].hex;
+        const onL = s < litL || (peakL > 0.03 && s === peakLIdx);
+        const onR = s < litR || (peakR > 0.03 && s === peakRIdx);
+        ladder.segmentsL[s]!.color.set(onL ? segHex : '#141820');
+        ladder.segmentsR[s]!.color.set(onR ? segHex : '#141820');
+      }
+    }
+
+    for (const seqInfo of this.seqNodes) {
+      const pads = this.stepPadsByNode.get(seqInfo.nodeId);
+      if (!pads) continue;
+      const rawStep = portVoltages[seqInfo.nodeIndex * 8 + 7] ?? -1;
+      const activeStep = rawStep >= -0.25 ? Math.round(rawStep) & 15 : -1;
+      for (const pad of pads) {
+        pad.setState(pad.state, pad.step === activeStep);
+      }
+    }
+
+    const drivePump = Math.min(0.0055, (rmsL + rmsR) * 0.016 * (0.5 + 0.5 * Math.sin(timeSec * 48)));
+    for (const spk of this.speakers) {
+      spk.cone.position.z = drivePump;
+    }
+
+    for (const sp of this.spatialInstruments) {
+      const mod = scene.modules.find((m) => m.id === sp.nodeId);
+      sp.update(timeSec, portVoltages, mod?.params ?? {});
+    }
+  }
+}

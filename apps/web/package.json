@@ -1,0 +1,22 @@
+{
+  "name": "@modularxr/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modularxr/audio-host": "workspace:*",
+    "@modularxr/plugin-sdk": "workspace:*",
+    "@modularxr/scene-schema": "workspace:*",
+    "@modularxr/xr-engine": "workspace:*"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json && vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "devDependencies": {
+    "@grame/faustwasm": "^0.23.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.2.0"
+  }
+}

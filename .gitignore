@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build*/
+packages/dsp-core/build-*/
+packages/dsp-core/dist/
+*.tsbuildinfo
+.DS_Store
+.vite/
+coverage/

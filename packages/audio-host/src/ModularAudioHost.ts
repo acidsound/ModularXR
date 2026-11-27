@@ -93,13 +93,17 @@ export class ModularAudioHost {
       return;
     }
 
+    // Create and resume AudioContext synchronously inside user gesture before async fetch/addModule
+    const ctx = new AudioContext({ sampleRate: opts.sampleRate ?? 48000, latencyHint: 'interactive' });
+    void ctx.resume().catch(() => {});
+
     const wasmResp = await fetch(opts.wasmUrl);
     if (!wasmResp.ok) {
+      await ctx.close().catch(() => {});
       throw new Error(`Failed to fetch dsp-core.wasm (${wasmResp.status})`);
     }
     const wasmBytes = await wasmResp.arrayBuffer();
 
-    const ctx = new AudioContext({ sampleRate: opts.sampleRate ?? 48000, latencyHint: 'interactive' });
     await ctx.audioWorklet.addModule(opts.workletUrl);
 
     const node = new AudioWorkletNode(ctx, 'modularxr-processor', {

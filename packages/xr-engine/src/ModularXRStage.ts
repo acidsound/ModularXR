@@ -140,6 +140,7 @@ export class ModularXRStage {
   private customManifests = new Map<string, MxPluginManifest>();
   private callbacks: StageCallbacks = {};
   private envTex: THREE.Texture | null = null;
+  private floorGrid: THREE.GridHelper | null = null;
   private updateMotes: ((t: number) => void) | null = null;
   private animStart = performance.now();
   private lastFrame = performance.now();
@@ -360,6 +361,7 @@ export class ModularXRStage {
 
     const grid = new THREE.GridHelper(8, 32, '#242c3a', '#151a23');
     grid.position.y = 0.0;
+    this.floorGrid = grid;
     this.scene.add(grid);
 
     const motes = createZeroGSpaceDustMotes(120);
@@ -437,6 +439,14 @@ export class ModularXRStage {
       });
 
       ctrl.addEventListener('selectstart', () => {
+        // Modal 3D menus run on 'select' (official WebXR user-activation event for audio & session switching)
+        if (this.systemMenu3D.isOpen || this.contextMenu3D.isOpen) return;
+        this.aimRayFromController(ctrl);
+        this.triggerPrimaryHit(false);
+      });
+
+      ctrl.addEventListener('select', () => {
+        if (!this.systemMenu3D.isOpen && !this.contextMenu3D.isOpen) return;
         this.aimRayFromController(ctrl);
         this.triggerPrimaryHit(false);
       });
@@ -931,10 +941,14 @@ export class ModularXRStage {
   }
 
   private positionOverlayBillboard(group: THREE.Group, ox: number, oy: number, oz: number): void {
-    this.camera.updateMatrixWorld(true);
-    const pos = new THREE.Vector3(ox, oy, oz).applyMatrix4(this.camera.matrixWorld);
+    const activeCam: THREE.Camera = this.renderer.xr.isPresenting
+      ? this.renderer.xr.getCamera()
+      : this.camera;
+    activeCam.updateMatrixWorld(true);
+    const pos = new THREE.Vector3(ox, oy, oz).applyMatrix4(activeCam.matrixWorld);
     group.position.copy(pos);
-    group.quaternion.copy(this.camera.quaternion);
+    activeCam.getWorldQuaternion(this.tmpQuat);
+    group.quaternion.copy(this.tmpQuat);
   }
 
   private executeContextMenuAction(action: ContextMenuAction): void {
@@ -1485,29 +1499,39 @@ export class ModularXRStage {
     this.systemMenu3D.setAudioPlaying(playing);
   }
 
+  private applyStageBackdrop(mode: 'vr' | 'mr'): void {
+    if (mode === 'mr') {
+      this.renderer.setClearColor(0x000000, 0);
+      this.scene.background = null;
+      this.scene.fog = null;
+      if (this.floorGrid) this.floorGrid.visible = false;
+    } else {
+      this.renderer.setClearColor(STUDIO_SURFACES.deepStageBg, 1);
+      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
+      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
+      if (this.floorGrid) this.floorGrid.visible = true;
+    }
+  }
+
   async enterWebXR(modeOverride?: 'vr' | 'mr'): Promise<boolean> {
     const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
     if (!xr) return false;
     const mode = modeOverride ?? this.xrMode;
     const sessionMode: XRSessionMode = mode === 'mr' ? 'immersive-ar' : 'immersive-vr';
-    const supported = await xr.isSessionSupported(sessionMode);
+    const supported = await xr.isSessionSupported(sessionMode).catch(() => false);
     if (!supported) return false;
+
+    const existing = this.renderer.xr.getSession();
+    if (existing) {
+      await existing.end().catch(() => {});
+    }
+
     const session = await xr.requestSession(sessionMode, {
       optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
     });
-    if (mode === 'mr') {
-      this.renderer.setClearAlpha(0);
-      this.scene.background = null;
-      this.scene.fog = null;
-    } else {
-      this.renderer.setClearAlpha(1);
-      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
-      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
-    }
+    this.applyStageBackdrop(mode);
     session.addEventListener('end', () => {
-      this.renderer.setClearAlpha(1);
-      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
-      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
+      this.applyStageBackdrop('vr');
     });
     await this.renderer.xr.setSession(session);
     return true;
@@ -1809,12 +1833,18 @@ export class ModularXRStage {
             this.createNewEmptyScene();
             break;
           case 'toggle_groove':
-            void Promise.resolve(this.callbacks.onRequestToggleAudio?.()).then((playing) => {
-              if (typeof playing === 'boolean') {
-                this.setAudioPlayingState(playing);
-                this.callbacks.onStatusReadout?.(playing ? 'AUDIO: GROOVE PLAYING' : 'AUDIO: STOPPED');
-              }
-            });
+            void Promise.resolve(this.callbacks.onRequestToggleAudio?.())
+              .then((playing) => {
+                if (typeof playing === 'boolean') {
+                  this.setAudioPlayingState(playing);
+                  this.callbacks.onStatusReadout?.(playing ? 'AUDIO: GROOVE PLAYING' : 'AUDIO: STOPPED');
+                }
+              })
+              .catch((err) => {
+                this.callbacks.onStatusReadout?.(
+                  `AUDIO ERROR: ${err instanceof Error ? err.message : String(err)}`
+                );
+              });
             break;
           case 'panic':
             this.systemMenu3D.close();
@@ -1823,9 +1853,26 @@ export class ModularXRStage {
           case 'toggle_xr_mode': {
             const nextMode = this.xrMode === 'vr' ? 'mr' : 'vr';
             this.setXrMode(nextMode);
-            this.callbacks.onStatusReadout?.(
-              nextMode === 'vr' ? 'XR MODE: VR (OPAQUE STUDIO)' : 'XR MODE: MR (PASSTHROUGH)'
-            );
+            if (this.renderer.xr.isPresenting) {
+              this.systemMenu3D.close();
+              void this.enterWebXR(nextMode)
+                .then((ok) => {
+                  this.callbacks.onStatusReadout?.(
+                    ok
+                      ? `WEBXR ${nextMode.toUpperCase()} ACTIVE`
+                      : `XR MODE SET TO ${nextMode.toUpperCase()} (TAP ENTER XR)`
+                  );
+                })
+                .catch(() => {
+                  this.callbacks.onStatusReadout?.(
+                    `XR MODE SET TO ${nextMode.toUpperCase()} (TAP ENTER XR)`
+                  );
+                });
+            } else {
+              this.callbacks.onStatusReadout?.(
+                nextMode === 'vr' ? 'XR MODE: VR (OPAQUE STUDIO)' : 'XR MODE: MR (PASSTHROUGH)'
+              );
+            }
             break;
           }
           case 'share_stage':

@@ -303,20 +303,24 @@ function renderCatalog(): void {
 }
 
 audioBtn.addEventListener('click', async () => {
-  if (host.running) {
-    await host.stop();
-    audioBtn.textContent = '▶ PLAY GROOVE';
-    stage.setAudioPlayingState(false);
-    stage.clearTelemetry();
-    rmsReadout.textContent = '-INF DB';
-    for (let i = 0; i < 12; i++) {
-      vuLCells[i]!.classList.remove('on');
-      vuRCells[i]!.classList.remove('on');
+  try {
+    if (host.running) {
+      await host.stop();
+      audioBtn.textContent = '▶ PLAY GROOVE';
+      stage.setAudioPlayingState(false);
+      stage.clearTelemetry();
+      rmsReadout.textContent = '-INF DB';
+      for (let i = 0; i < 12; i++) {
+        vuLCells[i]!.classList.remove('on');
+        vuRCells[i]!.classList.remove('on');
+      }
+    } else {
+      await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
+      audioBtn.textContent = '■ STOP GROOVE';
+      stage.setAudioPlayingState(true);
     }
-  } else {
-    await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
-    audioBtn.textContent = '■ STOP GROOVE';
-    stage.setAudioPlayingState(true);
+  } catch (err) {
+    statusReadout.textContent = `AUDIO ERROR: ${err instanceof Error ? err.message : String(err)}`;
   }
 });
 

@@ -1,16 +1,19 @@
 import * as THREE from 'three';
 import type { MxPluginManifest } from '@modularxr/plugin-sdk';
 import {
+  STAGE_SKINS,
   STUDIO_PALETTE_5,
   STUDIO_SURFACES,
   createEmptyStageScene,
   getModuleDescriptor,
+  getStageSkin,
   type MxrCable,
   type MxrModuleNode,
   type MxrRack,
-  type MxrScene
+  type MxrScene,
+  type StageSkinId
 } from '@modularxr/scene-schema';
-import { KitAssetLoader, createSharedKitMaterials } from './assets/KitAssetLoader.js';
+import { KitAssetLoader, applySkinToKitMaterials, createSharedKitMaterials } from './assets/KitAssetLoader.js';
 import {
   CableSystem3D,
   type CableVisibilityMode,
@@ -38,6 +41,7 @@ import {
   propagateRackTransformToModules,
   solveMagneticModulePlacement
 } from './rack/PlacementSolver.js';
+import { createNeonFloorGridMaterial } from './shaders/materials.js';
 import { FocusAndValueHUD3D } from './ui/FocusAndTooltip3D.js';
 import { LeftHandPalette3D, type PaletteItemSpec } from './ui/LeftHandPalette3D.js';
 import {
@@ -143,6 +147,11 @@ export class ModularXRStage {
   private callbacks: StageCallbacks = {};
   private envTex: THREE.Texture | null = null;
   private floorGrid: THREE.GridHelper | null = null;
+  private neonFloorMesh: THREE.Mesh | null = null;
+  private neonFloorMat: THREE.ShaderMaterial | null = null;
+  private neonLeftLight: THREE.PointLight | null = null;
+  private neonRightLight: THREE.PointLight | null = null;
+  private neonFrontLight: THREE.PointLight | null = null;
   private updateMotes: ((t: number) => void) | null = null;
   private animStart = performance.now();
   private lastFrame = performance.now();
@@ -155,6 +164,7 @@ export class ModularXRStage {
   private selectedEntity: SelectedStageEntity | null = null;
   private focusedRackId: string | null = null;
   private xrMode: 'vr' | 'mr' = 'vr';
+  private activeSkinId: StageSkinId = 'studio_metal';
   private activeCableOp: ActiveCableOperation | null = null;
   private pendingPaletteCard: {
     spec: PaletteItemSpec;
@@ -371,6 +381,23 @@ export class ModularXRStage {
     grid.position.y = 0.0;
     this.floorGrid = grid;
     this.scene.add(grid);
+
+    const floorMat = createNeonFloorGridMaterial('#00D9FF', '#FF1E8C', 0.9);
+    const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), floorMat);
+    floorMesh.rotation.x = -Math.PI * 0.5;
+    floorMesh.position.y = 0.001;
+    floorMesh.visible = false;
+    this.neonFloorMat = floorMat;
+    this.neonFloorMesh = floorMesh;
+    this.scene.add(floorMesh);
+
+    this.neonLeftLight = new THREE.PointLight('#00F0FF', 0, 4.5, 1.5);
+    this.neonLeftLight.position.set(-0.55, 1.65, -0.05);
+    this.neonRightLight = new THREE.PointLight('#FF1E8A', 0, 4.5, 1.5);
+    this.neonRightLight.position.set(0.55, 1.58, -0.10);
+    this.neonFrontLight = new THREE.PointLight('#00FF85', 0, 4.5, 1.5);
+    this.neonFrontLight.position.set(-0.15, 1.32, 0.25);
+    this.scene.add(this.neonLeftLight, this.neonRightLight, this.neonFrontLight);
 
     const motes = createZeroGSpaceDustMotes(120);
     this.scene.add(motes.points);
@@ -1429,6 +1456,7 @@ export class ModularXRStage {
     }
     this.builder.rebuildScene(mxrScene, this.customManifests);
     this.cables3D.syncCables(mxrScene.cables, this.builder.jackMap, true);
+    this.setStageSkin(mxrScene.stageSkinId ?? this.activeSkinId);
     this.syncControlsFromScene();
     this.syncTargetRackUI();
   }
@@ -1523,17 +1551,92 @@ export class ModularXRStage {
   }
 
   private applyStageBackdrop(mode: 'vr' | 'mr'): void {
+    const skin = getStageSkin(this.activeSkinId);
     if (mode === 'mr') {
       this.renderer.setClearColor(0x000000, 0);
       this.scene.background = null;
       this.scene.fog = null;
       if (this.floorGrid) this.floorGrid.visible = false;
+      if (this.neonFloorMesh) this.neonFloorMesh.visible = false;
     } else {
-      this.renderer.setClearColor(STUDIO_SURFACES.deepStageBg, 1);
-      this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
-      this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
-      if (this.floorGrid) this.floorGrid.visible = true;
+      this.renderer.setClearColor(skin.stageBg, 1);
+      this.scene.background = new THREE.Color(skin.stageBg);
+      this.scene.fog = new THREE.FogExp2(skin.stageBg, skin.fogDensity);
+      const useShaderFloor = skin.id !== 'studio_metal';
+      if (this.floorGrid) this.floorGrid.visible = !useShaderFloor;
+      if (this.neonFloorMesh && this.neonFloorMat) {
+        this.neonFloorMesh.visible = useShaderFloor;
+        this.neonFloorMat.uniforms.uColorA!.value.set(skin.palette5[0].hex);
+        this.neonFloorMat.uniforms.uColorB!.value.set(skin.palette5[1].hex);
+        this.neonFloorMat.uniforms.uGlow!.value = skin.id === 'neon_preview' ? 1.05 : 0.62;
+      }
     }
+
+    if (this.neonLeftLight && this.neonRightLight && this.neonFrontLight) {
+      if (skin.id === 'neon_preview') {
+        this.neonLeftLight.color.set('#00F0FF');
+        this.neonRightLight.color.set('#FF1E8A');
+        this.neonFrontLight.color.set('#00FF85');
+        this.neonLeftLight.intensity = 2.4;
+        this.neonRightLight.intensity = 2.2;
+        this.neonFrontLight.intensity = 1.4;
+      } else if (skin.id === 'pastel_ceramic') {
+        this.neonLeftLight.color.set('#7DD3FC');
+        this.neonRightLight.color.set('#FDA4AF');
+        this.neonFrontLight.color.set('#FCD34D');
+        this.neonLeftLight.intensity = 1.1;
+        this.neonRightLight.intensity = 1.0;
+        this.neonFrontLight.intensity = 0.7;
+      } else {
+        this.neonLeftLight.intensity = 0;
+        this.neonRightLight.intensity = 0;
+        this.neonFrontLight.intensity = 0;
+      }
+    }
+  }
+
+  setStageSkin(skinId: StageSkinId): void {
+    const prevSkin = getStageSkin(this.activeSkinId);
+    const skin = getStageSkin(skinId);
+    this.activeSkinId = skin.id;
+    if (this.currentScene) {
+      this.currentScene.stageSkinId = skin.id;
+      if (prevSkin.id !== skin.id) {
+        const remapColor = (hex: string): string => {
+          const idx = prevSkin.palette5.findIndex((p) => p.hex.toLowerCase() === hex.toLowerCase());
+          return idx >= 0 ? skin.palette5[idx]!.hex : hex;
+        };
+        for (const m of this.currentScene.modules) {
+          m.accentColor = remapColor(m.accentColor);
+          if (m.controlColors) {
+            for (const k of Object.keys(m.controlColors)) {
+              m.controlColors[k] = remapColor(m.controlColors[k]!);
+            }
+          }
+        }
+        for (const c of this.currentScene.cables) {
+          c.color = remapColor(c.color);
+        }
+        this.builder.rebuildScene(this.currentScene, this.customManifests);
+        this.cables3D.syncCables(this.currentScene.cables, this.builder.jackMap, true);
+        this.syncControlsFromScene();
+      }
+    }
+    applySkinToKitMaterials(this.mats, skin);
+    this.cables3D.setSkin(skin, this.builder.jackMap);
+    this.systemMenu3D.setSkinId(skin.id);
+    this.activeSwatchHex = skin.palette5[0].hex;
+    const activeMode = this.renderer.xr.isPresenting ? this.xrMode : 'vr';
+    this.applyStageBackdrop(activeMode);
+  }
+
+  cycleStageSkin(): StageSkinId {
+    const curIdx = STAGE_SKINS.findIndex((s) => s.id === this.activeSkinId);
+    const next = STAGE_SKINS[(curIdx + 1) % STAGE_SKINS.length]!;
+    this.setStageSkin(next.id);
+    this.callbacks.onStatusReadout?.(`STAGE SKIN: ${next.label} (${next.badge})`);
+    this.callbacks.onSceneMutated?.();
+    return next.id;
   }
 
   async enterWebXR(modeOverride?: 'vr' | 'mr'): Promise<boolean> {
@@ -1914,6 +2017,9 @@ export class ModularXRStage {
             }
             break;
           }
+          case 'cycle_skin':
+            this.cycleStageSkin();
+            break;
           case 'cycle_cables':
             this.cycleCableVisibility();
             break;

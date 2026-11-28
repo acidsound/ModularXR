@@ -42,6 +42,10 @@
   - Desktop: `WASD` + `E`/`Space` (Ascend) and `Q`/`C` (Descend) inertial flight; XR: thumbstick vertical thrust + grip pull-climb, paired with subtle ambient spatial dust motes and micro-haptic velocity feedback so vertical flight feels tactile and expressive.
 - **Planned XR Stage System Additions (Deferred)**:
   - **VR Background / Environment Selector**: When `XR MODE: VR` is selected in `StageSystemMenu3D`, allow choosing from curated 3D studio/stage environments (deferred; planned only, not yet implemented).
+- **Stage Skin Contract Rules (Extensible Component Rules)**:
+  - All 3D hardware panels, chassis, knobs, faders, and speakers must bind exclusively to `SharedKitMaterials` semantic roles (`chassisDark`, `satinSilverPanel`, `matteBlackPanel`, `stainlessMachined`, `darkShaft`, `knurledBody`, `speakerCabinet`, `speakerCone`) rather than hardcoding surface colors/roughness.
+  - Accent colors and cable shaders must derive from `StageSkinTokens` (`palette5`, `cable.radiusM`, `cable.sheathTint`, `cable.sheathOpacity`, `cable.coreGlow`), and every module/control must implement `setColor(hex)`.
+  - Skin switching is strictly visual (persisted as `stageSkinId` in `.mxr` JSON) and must never alter DSP graph topology or audio output.
 - **XR Controller-Scale Ergonomics & Minimum Clearance Standard** (calibrated to ~52mm-wide Quest 3 Touch Plus 6DoF controller heads):
   - **World Scale (`1.75x` Default XR Scale, User-Adjustable `1.0x ~ 2.5x`)**: Default XR `3U` row height = `225mm` (`0.225m`), `1 XR-HP` = `8.9mm`, with generous HP allocations (`8HP ~ 24HP` per module) rather than cramped physical density.
   - **Oversized Dials & Knobs (Zero Micro-Trimpots)**: Primary macro/cutoff/coarse dials `Ø 48mm ~ 56mm` (`28mm` tall); standard parameter knobs `Ø 34mm ~ 40mm` (`24mm` tall). Knobs `< 28mm` are strictly prohibited.

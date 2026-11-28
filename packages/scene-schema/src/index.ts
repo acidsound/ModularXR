@@ -1,6 +1,9 @@
 export * from './palette.js';
+export * from './skins.js';
 export * from './catalog.js';
 export * from './defaultScene.js';
+
+import type { StageSkinId } from './skins.js';
 
 export type Vec3 = [number, number, number];
 
@@ -68,6 +71,7 @@ export interface MxrScene {
   bpm: number;
   prngSeed: number;
   xrScale: number;
+  stageSkinId?: StageSkinId;
   masterOutput: {
     nodeId: string;
     portL: string;

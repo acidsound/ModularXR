@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { STUDIO_SURFACES } from '@modularxr/scene-schema';
+import { STUDIO_SURFACES, type StageSkinTokens } from '@modularxr/scene-schema';
 
 export const KIT_FILES = [
   '01_case_7u_ribbed.glb',
@@ -97,6 +97,23 @@ export function createSharedKitMaterials(): SharedKitMaterials {
       vertexColors: true
     })
   };
+}
+
+export function applySkinToKitMaterials(mats: SharedKitMaterials, skin: StageSkinTokens): void {
+  const apply = (mat: THREE.MeshStandardMaterial, spec: { color: string; metalness: number; roughness: number }) => {
+    mat.color.set(spec.color);
+    mat.metalness = spec.metalness;
+    mat.roughness = spec.roughness;
+    mat.needsUpdate = true;
+  };
+  apply(mats.chassisDark, skin.surfaces.chassisExtrusion);
+  apply(mats.satinSilverPanel, skin.surfaces.satinPanel);
+  apply(mats.matteBlackPanel, skin.surfaces.mattePanel);
+  apply(mats.stainlessMachined, skin.surfaces.hardwareMetal);
+  apply(mats.darkShaft, skin.surfaces.shaftMetal);
+  apply(mats.knurledBody, skin.surfaces.knurledBody);
+  apply(mats.speakerCabinet, skin.surfaces.speakerCabinet);
+  apply(mats.speakerCone, skin.surfaces.speakerCone);
 }
 
 export class KitAssetLoader {

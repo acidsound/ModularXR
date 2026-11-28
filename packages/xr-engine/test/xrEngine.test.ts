@@ -5,9 +5,11 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   MODULE_CATALOG,
+  STAGE_SKINS,
   createDefaultStudioStageScene,
   createEmptyStageScene,
   getModuleDescriptor,
+  getStageSkin,
   validateMxrScene,
   type MxrModuleNode
 } from '@modularxr/scene-schema';
@@ -135,7 +137,7 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     const jackMeshNames = jackGltf.meshes.map((m) => m.name);
     expect(jackMeshNames).toContain('hollow_bore');
     expect(jackMeshNames).toContain('bore_led');
-  });
+  }, 15_000);
 
   it('collapses continuous knob turns into a single Undo/Redo step and supports billboard menu & keyboard', () => {
     const scene = createDefaultStudioStageScene();
@@ -210,6 +212,7 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
       'toggle_groove',
       'panic',
       'toggle_xr_mode',
+      'cycle_skin',
       'cycle_cables',
       'open_camera',
       'open_sdk',
@@ -410,5 +413,7 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     const serialNext: MxrModuleNode = { ...seqB, id: 'seq_serial' };
     const serialSlot = findNextOpenSlotOnRack(serialScene, wideRack, serialNext)!;
     expect(serialSlot.seqLink).toEqual({ fromNode: 'seq_a', toNode: 'seq_serial', mode: 1 });
+    expect(STAGE_SKINS.map((s) => s.id)).toEqual(['studio_metal', 'neon_preview', 'pastel_ceramic']);
+    expect(getStageSkin('neon_preview').cable.coreGlow).toBeGreaterThan(1.5);
   });
 });

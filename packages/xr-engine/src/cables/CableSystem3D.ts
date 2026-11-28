@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { MxrCable } from '@modularxr/scene-schema';
+import { getStageSkin, type MxrCable, type StageSkinTokens } from '@modularxr/scene-schema';
 import type { KitAssetLoader } from '../assets/KitAssetLoader.js';
 import { createContainedCoreCableMaterial } from '../shaders/materials.js';
 
@@ -55,6 +55,7 @@ export function buildSweptTubeGeometry(
   const vertCount = (lenSegs + 1) * (radSegs + 1);
   const positions = new Float32Array(vertCount * 3);
   const normals = new Float32Array(vertCount * 3);
+  const tangents = new Float32Array(vertCount * 3);
   const uvs = new Float32Array(vertCount * 2);
   const indices: number[] = [];
 
@@ -102,6 +103,9 @@ export function buildSweptTubeGeometry(
       normals[vi] = nx;
       normals[vi + 1] = ny;
       normals[vi + 2] = nz;
+      tangents[vi] = tangent.x;
+      tangents[vi + 1] = tangent.y;
+      tangents[vi + 2] = tangent.z;
       vi += 3;
 
       uvs[uvi] = u;
@@ -123,6 +127,7 @@ export function buildSweptTubeGeometry(
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geom.setAttribute('aTangent', new THREE.BufferAttribute(tangents, 3));
   geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geom.setIndex(indices);
   return geom;
@@ -164,6 +169,7 @@ export class CableSystem3D {
   private readonly items = new Map<string, RenderedCable>();
   private ghostMesh: THREE.Mesh | null = null;
   private visibilityMode: CableVisibilityMode = 'solid';
+  private activeSkin: StageSkinTokens = getStageSkin('studio_metal');
   private suppressedCableId: string | null = null;
   private readonly tmpP0 = new THREE.Vector3();
   private readonly tmpN0 = new THREE.Vector3();
@@ -208,6 +214,24 @@ export class CableSystem3D {
     return next;
   }
 
+  setSkin(skin: StageSkinTokens, jackMap: ReadonlyMap<string, JackWorldBinding>): void {
+    const radiusChanged = Math.abs(this.activeSkin.cable.radiusM - skin.cable.radiusM) > 1e-5;
+    this.activeSkin = skin;
+    for (const item of this.items.values()) {
+      item.material.uniforms.uCoreGlow!.value = skin.cable.coreGlow;
+      item.material.uniforms.uSheathTint!.value.set(skin.cable.sheathTint);
+      this.applyVisibilityToItem(item);
+    }
+    if (this.ghostMesh) {
+      const gm = this.ghostMesh.material as THREE.ShaderMaterial;
+      gm.uniforms.uCoreGlow!.value = skin.cable.coreGlow;
+      gm.uniforms.uSheathTint!.value.set(skin.cable.sheathTint);
+    }
+    if (radiusChanged) {
+      this.refreshTransforms(jackMap);
+    }
+  }
+
   private applyVisibilityToItem(item: RenderedCable): void {
     item.group.visible = item.cable.id !== this.suppressedCableId;
     if (this.visibilityMode === 'plugs_only') {
@@ -222,9 +246,10 @@ export class CableSystem3D {
       item.bootMat.emissiveIntensity = 0.45;
     } else {
       item.tubeMesh.visible = true;
-      item.material.uniforms.uOpacity!.value = 1.0;
-      item.material.transparent = false;
-      item.material.depthWrite = true;
+      const op = this.activeSkin.cable.sheathOpacity;
+      item.material.uniforms.uOpacity!.value = op;
+      item.material.transparent = op < 0.99;
+      item.material.depthWrite = op >= 0.99;
       item.material.needsUpdate = true;
       item.bootMat.emissiveIntensity = 0.28;
     }
@@ -305,8 +330,13 @@ export class CableSystem3D {
         const throat1 = this.orientPlugToJack(pB.plug, this.tmpP1, this.tmpN1);
 
         const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
-        const geom = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag);
-        const mat = createContainedCoreCableMaterial(cable.color);
+        const geom = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
+        const mat = createContainedCoreCableMaterial(
+          cable.color,
+          this.activeSkin.cable.sheathOpacity,
+          this.activeSkin.cable.coreGlow,
+          this.activeSkin.cable.sheathTint
+        );
         const tubeMesh = new THREE.Mesh(geom, mat);
         tubeMesh.userData = { cableId: cable.id };
 
@@ -347,7 +377,7 @@ export class CableSystem3D {
           const throat1 = this.orientPlugToJack(existing.plugB, this.tmpP1, this.tmpN1);
           const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
           existing.tubeMesh.geometry.dispose();
-          existing.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag);
+          existing.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
         }
       }
     }
@@ -365,7 +395,7 @@ export class CableSystem3D {
       const throat1 = this.orientPlugToJack(item.plugB, this.tmpP1, this.tmpN1);
       const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
       item.tubeMesh.geometry.dispose();
-      item.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag);
+      item.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
     }
   }
 

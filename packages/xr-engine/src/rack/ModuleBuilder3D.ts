@@ -1075,11 +1075,12 @@ export class ModuleBuilder3D {
           const ox = normParams.orb_x ?? 0.5;
           const oy = normParams.orb_y ?? 0.5;
           const oz = normParams.orb_z ?? 0.5;
-          outer.rotation.y = (ox - 0.5) * 1.4;
-          mid.rotation.x = (oy - 0.5) * 1.4;
+          outer.rotation.y = (ox - 0.5) * 1.4 + timeSec * 0.42;
+          mid.rotation.x = (oy - 0.5) * 1.4 + Math.PI * 0.25 + timeSec * 0.62;
           inner.rotation.z = (oz - 0.5) * 1.4;
+          inner.rotation.y = Math.PI * 0.35 - timeSec * 0.88;
           ferroMat.uniforms.uTime!.value = timeSec;
-          ferroMat.uniforms.uActivity!.value = 0.25 + (ox + oy + oz) * 0.25;
+          ferroMat.uniforms.uActivity!.value = 0.35 + (ox + oy + oz) * 0.28;
         },
         setColor: (hex: string) => {
           ferroMat.uniforms.uColorA!.value.set(hex);

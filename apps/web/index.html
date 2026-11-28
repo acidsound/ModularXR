@@ -3,7 +3,75 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ModularXR — 3D WebXR Studio Stage</title>
+    <title>ModularXR — 3D Eurorack Modular Synth in WebXR &amp; Browser</title>
+    <meta
+      name="description"
+      content="Zero-install 3D Eurorack modular synthesizer powered by real-time C++ WASM DSP. Patch live glowing cables, sculpt sound with spatial instruments, and perform on Desktop, Mobile, or Meta Quest VR/MR."
+    />
+    <meta
+      name="keywords"
+      content="ModularXR, modular synthesizer, Eurorack, WebXR, VR synth, Meta Quest, Mixed Reality, WebAssembly DSP, AudioWorklet, 3D synth, FAUST DSP, spatial audio"
+    />
+    <meta name="author" content="ModularXR" />
+    <meta name="theme-color" content="#0A0E17" />
+    <link rel="canonical" href="https://acidsound.github.io/ModularXR/" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0E17'/%3E%3Cpolygon points='32,8 53,20 53,44 32,56 11,44 11,20' fill='none' stroke='%2338E8DF' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='11' fill='%23161B26' stroke='%23FF3B5C' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%2338E8DF'/%3E%3C/svg%3E"
+    />
+
+    <!-- Open Graph (Facebook, Discord, KakaoTalk, Slack, LinkedIn, iMessage) -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ModularXR" />
+    <meta property="og:url" content="https://acidsound.github.io/ModularXR/" />
+    <meta property="og:title" content="ModularXR — 3D Eurorack Modular Synth in WebXR &amp; Browser" />
+    <meta
+      property="og:description"
+      content="Patch a real-time C++ WASM modular synth in 3D space right in your browser or Meta Quest VR/MR. Zero install — live glowing patch cables, tactile hardware, and instant playback."
+    />
+    <meta property="og:image" content="https://acidsound.github.io/ModularXR/og-preview.jpg" />
+    <meta property="og:image:secure_url" content="https://acidsound.github.io/ModularXR/og-preview.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Close-up side view of ModularXR 3D Eurorack synthesizer racks with live glowing patch cables, backlit LED buttons, and machined metal faceplates"
+    />
+
+    <!-- Twitter / X Large Summary Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:url" content="https://acidsound.github.io/ModularXR/" />
+    <meta name="twitter:title" content="ModularXR — 3D Eurorack Modular Synth in WebXR &amp; Browser" />
+    <meta
+      name="twitter:description"
+      content="Zero-install 3D Eurorack synth powered by C++ WASM DSP. Patch glowing live-signal cables in your browser or Meta Quest VR/MR — hit ▶ and play."
+    />
+    <meta name="twitter:image" content="https://acidsound.github.io/ModularXR/og-preview.jpg" />
+    <meta
+      name="twitter:image:alt"
+      content="ModularXR 3D Eurorack modular synthesizer close-up with glowing live patch cables"
+    />
+
+    <!-- Structured Data (Rich Search Snippet) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "ModularXR",
+        "url": "https://acidsound.github.io/ModularXR/",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Web Browser, Meta Quest WebXR",
+        "description": "Zero-install 3D Eurorack modular synthesizer and WebXR performance stage powered by real-time C++ WebAssembly DSP and FAUST.",
+        "image": "https://acidsound.github.io/ModularXR/og-preview.jpg",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
     <script src="./coi-serviceworker.js"></script>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>

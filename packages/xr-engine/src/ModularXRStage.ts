@@ -1552,9 +1552,15 @@ export class ModularXRStage {
     const session = await xr.requestSession(sessionMode, {
       optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
     });
+    this.camPresetLerping = false;
+    this.locomotion.velocity.set(0, 0, 0);
+    // In WebXR local-floor, HMD eye height (~1.55-1.65m) adds on top of rigGroup.y:
+    // y=0, z=+0.18 places the player at standing arm's reach (~0.52-0.62m) in front of both racks & speakers.
+    this.locomotion.rigGroup.position.set(0, 0, 0.18);
     this.applyStageBackdrop(mode);
     session.addEventListener('end', () => {
       this.applyStageBackdrop('vr');
+      this.locomotion.rigGroup.position.set(0, 1.34, 0.52);
     });
     await this.renderer.xr.setSession(session);
     return true;
@@ -2580,23 +2586,16 @@ export class ModularXRStage {
         if (this.touchPanActive && e.touches.length === 2) {
           e.preventDefault();
           const info = readTwoTouch(e.touches);
-          const dx = info.midX - this.touchMidX;
-          const dy = info.midY - this.touchMidY;
           const dDist = info.dist - this.touchPinchDist;
           this.touchMidX = info.midX;
           this.touchMidY = info.midY;
           this.touchPinchDist = info.dist;
 
           this.camera.getWorldQuaternion(this.tmpQuat);
-          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.tmpQuat);
-          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.tmpQuat);
           const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.tmpQuat);
-          const panDelta = right
-            .multiplyScalar(-dx * 0.0022)
-            .addScaledVector(up, dy * 0.0022)
-            .addScaledVector(fwd, dDist * 0.0032);
-          this.locomotion.rigGroup.position.add(panDelta);
-          this.translateHeldDesktopObject(panDelta);
+          const zoomDelta = fwd.multiplyScalar(dDist * 0.0036);
+          this.locomotion.rigGroup.position.add(zoomDelta);
+          this.translateHeldDesktopObject(zoomDelta);
         }
       },
       { passive: false }
@@ -2833,7 +2832,9 @@ export class ModularXRStage {
     const input: ZeroGInputState = {
       forward: (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp') ? 1 : 0) -
         (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown') ? 1 : 0),
-      right: (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0) -
+      right:
+        this.uiStrafeThrust +
+        (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0) -
         (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft') ? 1 : 0),
       ascend:
         this.uiAscendThrust +

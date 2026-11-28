@@ -1111,9 +1111,7 @@ export class ModuleBuilder3D {
         typeId: 'AirRibbonTheremin',
         root,
         hitMesh: strip,
-        update: (timeSec) => {
-          root.position.y = mod.position[1] + Math.sin(timeSec * 1.4) * 0.008;
-        },
+        update: () => {},
         setColor: (hex: string) => {
           stripMat.color.set(hex);
           stripMat.emissive.set(hex);

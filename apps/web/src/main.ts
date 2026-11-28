@@ -54,8 +54,10 @@ const mxrExportBtn = document.getElementById('mxr-export-btn') as HTMLButtonElem
 const mxrApplyBtn = document.getElementById('mxr-apply-btn') as HTMLButtonElement;
 const mxrTextarea = document.getElementById('mxr-textarea') as HTMLTextAreaElement;
 
+const strafeLeftBtn = document.getElementById('strafe-left-btn') as HTMLButtonElement;
 const ascendBtn = document.getElementById('ascend-btn') as HTMLButtonElement;
 const descendBtn = document.getElementById('descend-btn') as HTMLButtonElement;
+const strafeRightBtn = document.getElementById('strafe-right-btn') as HTMLButtonElement;
 
 const host = new ModularAudioHost();
 let scene: MxrScene = createDefaultStudioStageScene();
@@ -286,12 +288,23 @@ lockBtn.addEventListener('click', () => {
   statusReadout.textContent = `PERFORM LOCK: ${stage.performLock ? 'ON' : 'OFF'}`;
 });
 
+strafeLeftBtn.addEventListener('pointerdown', () => stage.setStrafeThrust(-1));
+strafeLeftBtn.addEventListener('pointerup', () => stage.setStrafeThrust(0));
+strafeLeftBtn.addEventListener('pointerleave', () => stage.setStrafeThrust(0));
+strafeLeftBtn.addEventListener('pointercancel', () => stage.setStrafeThrust(0));
+strafeRightBtn.addEventListener('pointerdown', () => stage.setStrafeThrust(1));
+strafeRightBtn.addEventListener('pointerup', () => stage.setStrafeThrust(0));
+strafeRightBtn.addEventListener('pointerleave', () => stage.setStrafeThrust(0));
+strafeRightBtn.addEventListener('pointercancel', () => stage.setStrafeThrust(0));
+
 ascendBtn.addEventListener('pointerdown', () => stage.setAscendThrust(1));
 ascendBtn.addEventListener('pointerup', () => stage.setAscendThrust(0));
 ascendBtn.addEventListener('pointerleave', () => stage.setAscendThrust(0));
+ascendBtn.addEventListener('pointercancel', () => stage.setAscendThrust(0));
 descendBtn.addEventListener('pointerdown', () => stage.setAscendThrust(-1));
 descendBtn.addEventListener('pointerup', () => stage.setAscendThrust(0));
 descendBtn.addEventListener('pointerleave', () => stage.setAscendThrust(0));
+descendBtn.addEventListener('pointercancel', () => stage.setAscendThrust(0));
 
 function closeDrawers(except?: HTMLElement): void {
   for (const el of [paletteModalBackdrop, sdkDrawer, mxrDrawer]) {

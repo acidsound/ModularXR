@@ -11,63 +11,33 @@
     <canvas id="xr-stage-canvas"></canvas>
 
     <header class="hud-top">
-      <div class="hud-group">
-        <button id="audio-btn" class="btn btn-primary" type="button">▶ PLAY GROOVE</button>
-        <button id="xr-btn" class="btn" type="button">ENTER XR</button>
-        <button id="undo-btn" class="btn" type="button" disabled title="Undo (Cmd/Ctrl+Z or XR A)">↶ UNDO</button>
-        <button id="redo-btn" class="btn" type="button" disabled title="Redo (Cmd/Ctrl+Shift+Z or XR B)">↷ REDO</button>
-        <button id="menu-btn" class="btn" type="button" title="Object Menu / Stage System Menu (M or XR X)">MENU (M)</button>
-        <button id="panic-btn" class="btn" type="button" title="Panic: Reset all DSP voices &amp; delay/reverb buffers">PANIC</button>
-        <span id="sab-badge" class="badge">SAB</span>
-        <span id="scc-badge" class="badge badge-info">DAG 32-SMP</span>
-      </div>
-
-      <div class="hud-group">
-        <button id="palette-btn" class="btn" type="button">PALETTE (TAB)</button>
-        <button id="cables-btn" class="btn" type="button">CABLES: SOLID (H)</button>
-        <button id="add-rack-btn" class="btn" type="button">+ 7U RACK</button>
-        <button id="grab-btn" class="btn" type="button">MOVE / SNAP: OFF</button>
-        <button id="lock-btn" class="btn" type="button">PERFORM LOCK: OFF</button>
-        <button id="feedback-btn" class="btn" type="button">1-SAMPLE FM: OFF</button>
-        <button id="paint-btn" class="btn" type="button">PAINT</button>
-        <div id="palette-bar" class="palette-bar"></div>
-        <button id="rack-btn" class="btn" type="button">+ MODULE (19)</button>
-        <button id="sdk-btn" class="btn" type="button">SDK / FAUST</button>
-        <button id="mxr-btn" class="btn" type="button">.MXR JSON</button>
-      </div>
+      <button id="audio-btn" class="btn btn-icon btn-primary" type="button" title="Play / Stop Groove">▶</button>
+      <button id="xr-btn" class="btn btn-icon" type="button" title="Enter WebXR (VR / MR)">XR</button>
+      <button id="undo-btn" class="btn btn-icon" type="button" disabled title="Undo (Cmd/Ctrl+Z or XR A)">↶</button>
+      <button id="redo-btn" class="btn btn-icon" type="button" disabled title="Redo (Cmd/Ctrl+Shift+Z or XR B)">↷</button>
+      <button id="menu-btn" class="btn btn-icon" type="button" title="Stage System / Object Menu (M or XR X)">☰</button>
+      <button id="panic-btn" class="btn btn-icon" type="button" title="Panic: Reset all signals &amp; buffers">⚡</button>
+      <span class="hud-sep"></span>
+      <button id="palette-btn" class="btn btn-icon" type="button" title="Hardware Palette (Tab or Left Grip)">⊞</button>
+      <button id="grab-btn" class="btn btn-icon" type="button" title="Move / Snap Mode">✥</button>
+      <button id="lock-btn" class="btn btn-icon" type="button" title="Perform Lock (Protect Cables)">🔒</button>
     </header>
 
-    <div class="hud-bottom-left">
-      <div class="hud-row">
-        <button class="btn cam-btn" data-cam="stage" type="button">STAGE</button>
-        <button class="btn cam-btn" data-cam="groove_seq" type="button">16X4 SEQ</button>
-        <button class="btn cam-btn" data-cam="synth_rack" type="button">SYNTH 7U</button>
-        <button class="btn cam-btn" data-cam="speakers" type="button">SPEAKERS 3D</button>
-        <button class="btn cam-btn" data-cam="morph_orb" type="button">MORPH ORB</button>
-      </div>
-      <div class="hud-row">
-        <button id="ascend-btn" class="btn" type="button">▲ ASCEND (E)</button>
-        <button id="descend-btn" class="btn" type="button">▼ DESCEND (Q)</button>
-        <span id="status-readout" class="badge badge-info">CLICK/DRAG SOCKET PATCH · ALT+DRAG RELOCATE · M: MENU · CMD+Z: UNDO</span>
-      </div>
+    <div class="hud-bottom">
+      <button id="ascend-btn" class="btn btn-icon" type="button" title="Ascend (E / Space)">▲</button>
+      <button id="descend-btn" class="btn btn-icon" type="button" title="Descend (Q / C)">▼</button>
+      <span id="status-readout" class="badge badge-info status-line">M: SYSTEM MENU · TAB: PALETTE · CMD+Z: UNDO</span>
     </div>
 
-    <div class="hud-bottom-right">
-      <div class="vu-mini">
-        <span id="step-readout" class="mono">STEP 01</span>
-        <div id="vu-l" class="vu-strip"></div>
-        <div id="vu-r" class="vu-strip"></div>
-        <span id="rms-readout" class="mono">-INF DB</span>
-      </div>
+    <div id="palette-modal-backdrop" class="modal-backdrop hidden">
+      <aside id="catalog-drawer" class="drawer modal-card" role="dialog" aria-modal="true" aria-label="Hardware Palette">
+        <div class="drawer-hdr">
+          <span>HARDWARE PALETTE</span>
+          <button id="catalog-close" class="btn" type="button">✕</button>
+        </div>
+        <div id="catalog-list" class="catalog-list"></div>
+      </aside>
     </div>
-
-    <aside id="catalog-drawer" class="drawer hidden">
-      <div class="drawer-hdr">
-        <span>ADD HARDWARE MODULE</span>
-        <button id="catalog-close" class="btn" type="button">CLOSE</button>
-      </div>
-      <div id="catalog-list" class="catalog-list"></div>
-    </aside>
 
     <aside id="sdk-drawer" class="drawer hidden">
       <div class="drawer-hdr">

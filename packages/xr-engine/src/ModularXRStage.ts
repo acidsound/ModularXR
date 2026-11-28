@@ -72,6 +72,8 @@ export interface StageCallbacks {
   onRequestListScenes?: () => SavedSceneSlotSummary[];
   onRequestLoadScene?: (slotId: string) => MxrScene | null;
   onRequestToggleAudio?: () => Promise<boolean> | boolean;
+  onRequestOpenSdkDrawer?: () => void;
+  onRequestOpenMxrDrawer?: () => void;
   onRequestPanic?: (scene: MxrScene) => void;
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   onSelectionChange?: (selected: SelectedStageEntity | null) => void;
@@ -165,6 +167,7 @@ export class ModularXRStage {
 
   private keysHeld = new Set<string>();
   private uiAscendThrust = 0;
+  private uiStrafeThrust = 0;
   private camPresetLerping = false;
   private camTargetPos = new THREE.Vector3(0, 1.34, 0.52);
   private camTargetYaw = 0;
@@ -185,6 +188,10 @@ export class ModularXRStage {
   private dragStartY = 0;
   private dragStartX = 0;
   private dragStartVal = 0;
+  private touchPanActive = false;
+  private touchMidX = 0;
+  private touchMidY = 0;
+  private touchPinchDist = 0;
   private latestPortVoltages = new Float32Array(32 * 8);
   private latestRmsL = 0;
   private latestRmsR = 0;
@@ -194,7 +201,8 @@ export class ModularXRStage {
   private xrControllers: THREE.Group[] = [];
   private xrGripInputSources: (XRInputSource | null)[] = [null, null];
   private xrStickLatched = false;
-  private xrBtnLatched = { a: false, b: false, x: false, y: false };
+  private xrRightStickLatched = false;
+  private xrBtnLatched = { a: false, b: false, x: false, y: false, rightStickBtn: false };
   private xrLocomotionGrab = false;
   private xrMovingModuleId: string | null = null;
   private xrMovingRackId: string | null = null;
@@ -1116,6 +1124,7 @@ export class ModularXRStage {
 
   cycleCableVisibility(): CableVisibilityMode {
     const mode = this.cables3D.cycleVisibilityMode();
+    this.systemMenu3D.setCableMode(mode);
     const label =
       mode === 'solid'
         ? 'CABLES: SOLID'
@@ -1125,6 +1134,16 @@ export class ModularXRStage {
     this.callbacks.onCableVisibilityChange?.(mode);
     this.callbacks.onStatusReadout?.(label);
     return mode;
+  }
+
+  cyclePaintSwatch(delta = 1): string {
+    const curIdx = STUDIO_PALETTE_5.findIndex((s) => s.hex === this.activeSwatchHex);
+    const baseIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = ((baseIdx + delta) % STUDIO_PALETTE_5.length + STUDIO_PALETTE_5.length) % STUDIO_PALETTE_5.length;
+    const next = STUDIO_PALETTE_5[nextIdx]!;
+    this.activeSwatchHex = next.hex;
+    this.callbacks.onStatusReadout?.(`PAINT SWATCH: ${next.label} (${next.hex})`);
+    return next.hex;
   }
 
   spawnRackInFront(): MxrRack | null {
@@ -1486,6 +1505,10 @@ export class ModularXRStage {
     this.uiAscendThrust = val;
   }
 
+  setStrafeThrust(val: number): void {
+    this.uiStrafeThrust = val;
+  }
+
   getXrMode(): 'vr' | 'mr' {
     return this.xrMode;
   }
@@ -1813,6 +1836,16 @@ export class ModularXRStage {
           }
           return true;
         }
+        if (spec.cameraPresetId) {
+          this.systemMenu3D.close();
+          if (this.xrMode === 'mr') {
+            this.callbacks.onStatusReadout?.('CAMERA PRESETS DISABLED IN MR PASSTHROUGH');
+          } else {
+            this.setCameraPreset(spec.cameraPresetId as CameraPresetId);
+            this.callbacks.onStatusReadout?.(`CAMERA: ${spec.label}`);
+          }
+          return true;
+        }
         switch (spec.action) {
           case 'save_scene': {
             const msg = this.callbacks.onRequestSaveScene?.(this.currentScene) ?? 'SAVED SCENE';
@@ -1875,6 +1908,24 @@ export class ModularXRStage {
             }
             break;
           }
+          case 'cycle_cables':
+            this.cycleCableVisibility();
+            break;
+          case 'open_camera':
+            if (this.xrMode === 'mr') {
+              this.callbacks.onStatusReadout?.('CAMERA PRESETS DISABLED IN MR PASSTHROUGH');
+            } else {
+              this.systemMenu3D.openCameraList();
+            }
+            break;
+          case 'open_sdk':
+            this.systemMenu3D.close();
+            this.callbacks.onRequestOpenSdkDrawer?.();
+            break;
+          case 'open_mxr':
+            this.systemMenu3D.close();
+            this.callbacks.onRequestOpenMxrDrawer?.();
+            break;
           case 'share_stage':
             this.callbacks.onStatusReadout?.('SHARE STAGE: RESERVED FOR PHASE 4');
             break;
@@ -2496,6 +2547,69 @@ export class ModularXRStage {
       { passive: false }
     );
 
+    // Two-finger mobile touch: parallel pan + pinch dolly
+    const readTwoTouch = (touches: TouchList) => {
+      const t0 = touches[0]!;
+      const t1 = touches[1]!;
+      return {
+        midX: (t0.clientX + t1.clientX) * 0.5,
+        midY: (t0.clientY + t1.clientY) * 0.5,
+        dist: Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+      };
+    };
+
+    this.canvas.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          if (this.dragMode === 'orbit') this.dragMode = null;
+          this.touchPanActive = true;
+          const info = readTwoTouch(e.touches);
+          this.touchMidX = info.midX;
+          this.touchMidY = info.midY;
+          this.touchPinchDist = info.dist;
+        }
+      },
+      { passive: false }
+    );
+
+    this.canvas.addEventListener(
+      'touchmove',
+      (e) => {
+        if (this.touchPanActive && e.touches.length === 2) {
+          e.preventDefault();
+          const info = readTwoTouch(e.touches);
+          const dx = info.midX - this.touchMidX;
+          const dy = info.midY - this.touchMidY;
+          const dDist = info.dist - this.touchPinchDist;
+          this.touchMidX = info.midX;
+          this.touchMidY = info.midY;
+          this.touchPinchDist = info.dist;
+
+          this.camera.getWorldQuaternion(this.tmpQuat);
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.tmpQuat);
+          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.tmpQuat);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.tmpQuat);
+          const panDelta = right
+            .multiplyScalar(-dx * 0.0022)
+            .addScaledVector(up, dy * 0.0022)
+            .addScaledVector(fwd, dDist * 0.0032);
+          this.locomotion.rigGroup.position.add(panDelta);
+          this.translateHeldDesktopObject(panDelta);
+        }
+      },
+      { passive: false }
+    );
+
+    const endTouchPan = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        this.touchPanActive = false;
+      }
+    };
+    this.canvas.addEventListener('touchend', endTouchPan);
+    this.canvas.addEventListener('touchcancel', endTouchPan);
+
     window.addEventListener('keydown', (e) => {
       if ((e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'INPUT') {
         return;
@@ -2645,6 +2759,29 @@ export class ModularXRStage {
         this.cycleCableVisibility();
       }
       this.xrBtnLatched.y = yPressed;
+
+      // Right Controller Thumbstick: Click toggles Paint Mode, Left/Right cycles 5-color swatch
+      const rightStickClick = Boolean(rightSrc?.gamepad?.buttons[3]?.pressed);
+      if (rightStickClick && !this.xrBtnLatched.rightStickBtn) {
+        this.paintMode = !this.paintMode;
+        const swatch = STUDIO_PALETTE_5.find((s) => s.hex === this.activeSwatchHex);
+        this.callbacks.onStatusReadout?.(
+          this.paintMode
+            ? `PAINT MODE: ON (${swatch?.label ?? this.activeSwatchHex})`
+            : 'PAINT MODE: OFF'
+        );
+      }
+      this.xrBtnLatched.rightStickBtn = rightStickClick;
+
+      const rightStickX = rightSrc?.gamepad?.axes[2] ?? 0;
+      if (Math.abs(rightStickX) > 0.65) {
+        if (!this.xrRightStickLatched) {
+          this.cyclePaintSwatch(rightStickX > 0 ? 1 : -1);
+          this.xrRightStickLatched = true;
+        }
+      } else {
+        this.xrRightStickLatched = false;
+      }
 
       if (this.xrLocomotionGrab) {
         rightCtrl.getWorldPosition(this.tmpVecA);

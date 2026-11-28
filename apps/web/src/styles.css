@@ -25,53 +25,60 @@ body {
   width: 100%;
   height: 100%;
   display: block;
+  touch-action: none;
 }
 
 .hud-top,
-.hud-bottom-left,
-.hud-bottom-right,
+.hud-bottom,
 .drawer {
   position: fixed;
   z-index: 10;
-  background: rgba(16, 20, 27, 0.82);
+  background: rgba(16, 20, 27, 0.84);
   backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
 }
 
 .hud-top {
-  top: 12px;
-  left: 12px;
-  right: 12px;
-  padding: 8px 12px;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  padding: 6px 8px;
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.hud-group,
-.hud-row {
+.hud-top::-webkit-scrollbar {
+  display: none;
+}
+
+.hud-sep {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.14);
+  flex-shrink: 0;
+}
+
+.hud-group {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
-.hud-bottom-left {
-  left: 12px;
-  bottom: 12px;
-  padding: 8px 10px;
+.hud-bottom {
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  padding: 6px 8px;
   display: flex;
-  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
-}
-
-.hud-bottom-right {
-  right: 12px;
-  bottom: 12px;
-  padding: 8px 12px;
 }
 
 .btn {
@@ -84,6 +91,26 @@ body {
   font-weight: 700;
   letter-spacing: 0.04em;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-icon {
+  min-width: 34px;
+  height: 30px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+
+.status-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -176,10 +203,10 @@ body {
 }
 
 .drawer {
-  top: 66px;
-  right: 12px;
-  width: 390px;
-  max-height: calc(100vh - 140px);
+  top: 56px;
+  right: 10px;
+  width: min(390px, calc(100vw - 20px));
+  max-height: calc(100vh - 120px);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -187,8 +214,27 @@ body {
   overflow: auto;
 }
 
-.drawer.hidden {
+.drawer.hidden,
+.modal-backdrop.hidden {
   display: none;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  background: rgba(6, 9, 14, 0.72);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-card {
+  position: static;
+  width: min(440px, 100%);
+  max-height: min(78vh, 620px);
 }
 
 .drawer-hdr,

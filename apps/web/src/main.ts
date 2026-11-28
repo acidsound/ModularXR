@@ -18,7 +18,6 @@ import {
   ModularXRStage,
   findNextOpenSlotOnRack,
   solveMagneticModulePlacement,
-  type CameraPresetId,
   type SavedSceneSlotSummary
 } from '@modularxr/xr-engine';
 
@@ -33,28 +32,15 @@ const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
 const redoBtn = document.getElementById('redo-btn') as HTMLButtonElement;
 const menuBtn = document.getElementById('menu-btn') as HTMLButtonElement;
 const panicBtn = document.getElementById('panic-btn') as HTMLButtonElement;
-const sabBadge = document.getElementById('sab-badge') as HTMLElement;
-const sccBadge = document.getElementById('scc-badge') as HTMLElement;
 const paletteBtn = document.getElementById('palette-btn') as HTMLButtonElement;
-const cablesBtn = document.getElementById('cables-btn') as HTMLButtonElement;
-const addRackBtn = document.getElementById('add-rack-btn') as HTMLButtonElement;
 const grabBtn = document.getElementById('grab-btn') as HTMLButtonElement;
 const lockBtn = document.getElementById('lock-btn') as HTMLButtonElement;
-const feedbackBtn = document.getElementById('feedback-btn') as HTMLButtonElement;
-const paintBtn = document.getElementById('paint-btn') as HTMLButtonElement;
-const paletteBar = document.getElementById('palette-bar') as HTMLElement;
 const statusReadout = document.getElementById('status-readout') as HTMLElement;
-const stepReadout = document.getElementById('step-readout') as HTMLElement;
-const rmsReadout = document.getElementById('rms-readout') as HTMLElement;
-const vuLEl = document.getElementById('vu-l') as HTMLElement;
-const vuREl = document.getElementById('vu-r') as HTMLElement;
 
-const rackBtn = document.getElementById('rack-btn') as HTMLButtonElement;
-const catalogDrawer = document.getElementById('catalog-drawer') as HTMLElement;
+const paletteModalBackdrop = document.getElementById('palette-modal-backdrop') as HTMLElement;
 const catalogClose = document.getElementById('catalog-close') as HTMLButtonElement;
 const catalogList = document.getElementById('catalog-list') as HTMLElement;
 
-const sdkBtn = document.getElementById('sdk-btn') as HTMLButtonElement;
 const sdkDrawer = document.getElementById('sdk-drawer') as HTMLElement;
 const sdkClose = document.getElementById('sdk-close') as HTMLButtonElement;
 const loadWavefolderBtn = document.getElementById('load-wavefolder-btn') as HTMLButtonElement;
@@ -62,7 +48,6 @@ const compileFaustBtn = document.getElementById('compile-faust-btn') as HTMLButt
 const faustCodeEl = document.getElementById('faust-code') as HTMLTextAreaElement;
 const sdkLogEl = document.getElementById('sdk-log') as HTMLElement;
 
-const mxrBtn = document.getElementById('mxr-btn') as HTMLButtonElement;
 const mxrDrawer = document.getElementById('mxr-drawer') as HTMLElement;
 const mxrClose = document.getElementById('mxr-close') as HTMLButtonElement;
 const mxrExportBtn = document.getElementById('mxr-export-btn') as HTMLButtonElement;
@@ -74,7 +59,6 @@ const descendBtn = document.getElementById('descend-btn') as HTMLButtonElement;
 
 const host = new ModularAudioHost();
 let scene: MxrScene = createDefaultStudioStageScene();
-let feedbackOn = false;
 
 const faustCompiler = new FaustModuleCompiler({
   jsFile: `${BASE}faustwasm/libfaust-wasm.js`,
@@ -147,18 +131,27 @@ const stage = new ModularXRStage(canvas, {
   onRequestToggleAudio: async () => {
     if (host.running) {
       await host.stop();
-      audioBtn.textContent = '▶ PLAY GROOVE';
+      audioBtn.textContent = '▶';
+      audioBtn.classList.add('btn-primary');
       stage.clearTelemetry();
-      rmsReadout.textContent = '-INF DB';
-      for (let i = 0; i < 12; i++) {
-        vuLCells[i]!.classList.remove('on');
-        vuRCells[i]!.classList.remove('on');
-      }
       return false;
     }
     await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
-    audioBtn.textContent = '■ STOP GROOVE';
+    audioBtn.textContent = '■';
     return true;
+  },
+  onRequestOpenSdkDrawer: () => {
+    closeDrawers(sdkDrawer);
+    sdkDrawer.classList.remove('hidden');
+  },
+  onRequestOpenMxrDrawer: () => {
+    closeDrawers(mxrDrawer);
+    mxrDrawer.classList.remove('hidden');
+    void (async () => {
+      mxrTextarea.value = host.running
+        ? (await host.exportMxrJson()) || JSON.stringify(scene, null, 2)
+        : JSON.stringify(scene, null, 2);
+    })();
   },
   onRequestPanic: (sc) => {
     host.panic(sc);
@@ -183,15 +176,6 @@ const stage = new ModularXRStage(canvas, {
   onCableDisconnect: (cableId) => {
     host.disconnectCable(cableId);
   },
-  onCableVisibilityChange: (mode) => {
-    cablesBtn.textContent =
-      mode === 'solid'
-        ? 'CABLES: SOLID (H)'
-        : mode === 'ghost'
-          ? 'CABLES: GHOST (H)'
-          : 'CABLES: PLUGS (H)';
-    cablesBtn.classList.toggle('btn-primary', mode !== 'solid');
-  },
   onMorph3D: (x, y, z) => {
     host.morph3D(x, y, z);
   },
@@ -199,30 +183,6 @@ const stage = new ModularXRStage(canvas, {
     statusReadout.textContent = text;
   }
 });
-
-if (host.isCrossOriginIsolated && host.hasSharedArrayBuffer) {
-  sabBadge.textContent = 'COOP/COEP SAB READY';
-  sabBadge.classList.add('badge-ok');
-}
-
-host.onTopologyChange = (sccs) => {
-  sccBadge.textContent = sccs > 0 ? `1-SAMPLE SCC (${sccs})` : 'DAG 32-SMP';
-  sccBadge.classList.toggle('badge-ok', sccs > 0);
-};
-
-function makeVuCells(el: HTMLElement): HTMLElement[] {
-  el.innerHTML = '';
-  const arr: HTMLElement[] = [];
-  for (let i = 0; i < 12; i++) {
-    const cell = document.createElement('div');
-    cell.className = `vu-cell ${i < 7 ? 'green' : i < 10 ? 'amber' : 'coral'}`;
-    el.appendChild(cell);
-    arr.push(cell);
-  }
-  return arr;
-}
-const vuLCells = makeVuCells(vuLEl);
-const vuRCells = makeVuCells(vuREl);
 
 function spawnAndDockModule(mod: MxrModuleNode): void {
   let seqLink: { fromNode: string; toNode: string; mode: 0 | 1 | 2 } | undefined;
@@ -257,66 +217,16 @@ function spawnAndDockModule(mod: MxrModuleNode): void {
   }
 }
 
-function renderPalette(): void {
-  paletteBar.innerHTML = '';
-  for (const sw of STUDIO_PALETTE_5) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'swatch' + (sw.hex === stage.activeSwatchHex ? ' active' : '');
-    btn.style.backgroundColor = sw.hex;
-    btn.style.color = sw.hex;
-    btn.title = sw.label;
-    btn.addEventListener('click', () => {
-      stage.activeSwatchHex = sw.hex;
-      document.documentElement.style.setProperty('--accent', sw.hex);
-      renderPalette();
-    });
-    paletteBar.appendChild(btn);
-  }
-}
-
-function renderCatalog(): void {
-  catalogList.innerHTML = '';
-  for (const desc of MODULE_CATALOG) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'cat-item';
-    btn.title = desc.description;
-    btn.innerHTML = `<strong>${desc.title}</strong><span class="cat-meta">${desc.category.toUpperCase()} · ${desc.hp}HP</span>`;
-    btn.addEventListener('click', () => {
-      const id = `${desc.typeId.slice(0, 4).toLowerCase()}_${Date.now().toString(36).slice(-3)}`;
-      const params: Record<string, number> = {};
-      for (const p of desc.params) params[p.id] = p.defaultNorm;
-      spawnAndDockModule({
-        id,
-        typeId: desc.typeId,
-        panelFinish: desc.panelFinish,
-        accentColor: stage.activeSwatchHex,
-        rackId: null,
-        position: [0.0, 1.30, -0.25],
-        params
-      });
-      statusReadout.textContent = `ADDED ${desc.title} (${id})`;
-    });
-    catalogList.appendChild(btn);
-  }
-}
-
 audioBtn.addEventListener('click', async () => {
   try {
     if (host.running) {
       await host.stop();
-      audioBtn.textContent = '▶ PLAY GROOVE';
+      audioBtn.textContent = '▶';
       stage.setAudioPlayingState(false);
       stage.clearTelemetry();
-      rmsReadout.textContent = '-INF DB';
-      for (let i = 0; i < 12; i++) {
-        vuLCells[i]!.classList.remove('on');
-        vuRCells[i]!.classList.remove('on');
-      }
     } else {
       await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
-      audioBtn.textContent = '■ STOP GROOVE';
+      audioBtn.textContent = '■';
       stage.setAudioPlayingState(true);
     }
   } catch (err) {
@@ -348,70 +258,32 @@ panicBtn.addEventListener('click', () => {
   stage.triggerPanic();
 });
 
+function isMobileViewport(): boolean {
+  return window.matchMedia('(max-width: 768px), (pointer: coarse)').matches;
+}
+
 paletteBtn.addEventListener('click', () => {
+  if (isMobileViewport()) {
+    closeDrawers(paletteModalBackdrop);
+    const opening = paletteModalBackdrop.classList.contains('hidden');
+    paletteModalBackdrop.classList.toggle('hidden', !opening);
+    paletteBtn.classList.toggle('btn-primary', opening);
+    return;
+  }
   const open = stage.togglePalette();
   paletteBtn.classList.toggle('btn-primary', open);
 });
 
-cablesBtn.addEventListener('click', () => {
-  stage.cycleCableVisibility();
-});
-
-addRackBtn.addEventListener('click', () => {
-  stage.spawnRackInFront();
-});
-
 grabBtn.addEventListener('click', () => {
   stage.grabMode = !stage.grabMode;
-  grabBtn.textContent = `MOVE / SNAP: ${stage.grabMode ? 'ON' : 'OFF'}`;
   grabBtn.classList.toggle('btn-primary', stage.grabMode);
+  statusReadout.textContent = `MOVE / SNAP: ${stage.grabMode ? 'ON' : 'OFF'}`;
 });
 
 lockBtn.addEventListener('click', () => {
   stage.performLock = !stage.performLock;
-  lockBtn.textContent = `PERFORM LOCK: ${stage.performLock ? 'ON' : 'OFF'}`;
   lockBtn.classList.toggle('btn-primary', stage.performLock);
-});
-
-paintBtn.addEventListener('click', () => {
-  stage.paintMode = !stage.paintMode;
-  paintBtn.classList.toggle('btn-primary', stage.paintMode);
-});
-
-feedbackBtn.addEventListener('click', () => {
-  feedbackOn = !feedbackOn;
-  stage.history.recordMutation(scene, 'TOGGLE 1-SAMPLE FM', () => {
-    if (feedbackOn) {
-      scene.cables = scene.cables.filter((c) => !(c.toNode === 'vco_1' && c.toPort === 'fm_in'));
-      scene.cables.push({
-        id: 'c_fb_vcf_vco',
-        fromNode: 'vcf_1',
-        fromPort: 'out',
-        toNode: 'vco_1',
-        toPort: 'fm_in',
-        polyChannels: 1,
-        color: STUDIO_PALETTE_5[1].hex
-      });
-    } else {
-      scene.cables = scene.cables.filter((c) => c.id !== 'c_fb_vcf_vco');
-    }
-  });
-  undoBtn.disabled = !stage.history.canUndo;
-  redoBtn.disabled = !stage.history.canRedo;
-  stage.loadScene(scene, false);
-  if (feedbackOn) {
-    host.connectCable('c_fb_vcf_vco', 'vcf_1', 'out', 'vco_1', 'fm_in', 1);
-  } else {
-    host.disconnectCable('c_fb_vcf_vco');
-  }
-  feedbackBtn.textContent = `1-SAMPLE FM: ${feedbackOn ? 'ON' : 'OFF'}`;
-  feedbackBtn.classList.toggle('btn-primary', feedbackOn);
-});
-
-document.querySelectorAll<HTMLButtonElement>('.cam-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    stage.setCameraPreset((btn.dataset.cam ?? 'stage') as CameraPresetId);
-  });
+  statusReadout.textContent = `PERFORM LOCK: ${stage.performLock ? 'ON' : 'OFF'}`;
 });
 
 ascendBtn.addEventListener('pointerdown', () => stage.setAscendThrust(1));
@@ -422,32 +294,24 @@ descendBtn.addEventListener('pointerup', () => stage.setAscendThrust(0));
 descendBtn.addEventListener('pointerleave', () => stage.setAscendThrust(0));
 
 function closeDrawers(except?: HTMLElement): void {
-  for (const el of [catalogDrawer, sdkDrawer, mxrDrawer]) {
+  for (const el of [paletteModalBackdrop, sdkDrawer, mxrDrawer]) {
     if (el !== except) el.classList.add('hidden');
+  }
+  if (except !== paletteModalBackdrop && isMobileViewport()) {
+    paletteBtn.classList.remove('btn-primary');
   }
 }
 
-rackBtn.addEventListener('click', () => {
-  closeDrawers(catalogDrawer);
-  catalogDrawer.classList.toggle('hidden');
-});
-catalogClose.addEventListener('click', () => catalogDrawer.classList.add('hidden'));
+function closePaletteModal(): void {
+  paletteModalBackdrop.classList.add('hidden');
+  paletteBtn.classList.remove('btn-primary');
+}
 
-sdkBtn.addEventListener('click', () => {
-  closeDrawers(sdkDrawer);
-  sdkDrawer.classList.toggle('hidden');
+catalogClose.addEventListener('click', closePaletteModal);
+paletteModalBackdrop.addEventListener('click', (e) => {
+  if (e.target === paletteModalBackdrop) closePaletteModal();
 });
 sdkClose.addEventListener('click', () => sdkDrawer.classList.add('hidden'));
-
-mxrBtn.addEventListener('click', async () => {
-  closeDrawers(mxrDrawer);
-  mxrDrawer.classList.toggle('hidden');
-  if (!mxrDrawer.classList.contains('hidden')) {
-    mxrTextarea.value = host.running
-      ? (await host.exportMxrJson()) || JSON.stringify(scene, null, 2)
-      : JSON.stringify(scene, null, 2);
-  }
-});
 mxrClose.addEventListener('click', () => mxrDrawer.classList.add('hidden'));
 
 mxrExportBtn.addEventListener('click', async () => {
@@ -522,18 +386,6 @@ compileFaustBtn.addEventListener('click', async () => {
 const telemetryFrame = createEmptyTelemetryFrame();
 function updateTelemetryHud(): void {
   if (host.running && host.readTelemetry(telemetryFrame)) {
-    const db =
-      telemetryFrame.rmsL > 1e-4 ? 20 * Math.log10(telemetryFrame.rmsL) : -72;
-    rmsReadout.textContent = `${db.toFixed(1)} DB`;
-    stepReadout.textContent = `STEP ${String(telemetryFrame.stepIndex + 1).padStart(2, '0')}`;
-
-    const litL = Math.min(12, Math.floor(telemetryFrame.rmsL * 14));
-    const litR = Math.min(12, Math.floor(telemetryFrame.rmsR * 14));
-    for (let i = 0; i < 12; i++) {
-      vuLCells[i]!.classList.toggle('on', i < litL);
-      vuRCells[i]!.classList.toggle('on', i < litR);
-    }
-
     stage.pushTelemetry(
       telemetryFrame.rmsL,
       telemetryFrame.rmsR,
@@ -545,7 +397,45 @@ function updateTelemetryHud(): void {
   requestAnimationFrame(updateTelemetryHud);
 }
 
-renderPalette();
+function renderCatalog(): void {
+  catalogList.innerHTML = '';
+
+  const rackBtnItem = document.createElement('button');
+  rackBtnItem.type = 'button';
+  rackBtnItem.className = 'cat-item';
+  rackBtnItem.innerHTML = '<strong>+ 7U RACK CASE</strong><span class="cat-meta">120HP MOVABLE BOAT</span>';
+  rackBtnItem.addEventListener('click', () => {
+    stage.spawnRackInFront();
+    closePaletteModal();
+  });
+  catalogList.appendChild(rackBtnItem);
+
+  for (const desc of MODULE_CATALOG) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cat-item';
+    btn.title = desc.description;
+    btn.innerHTML = `<strong>${desc.title}</strong><span class="cat-meta">${desc.category.toUpperCase()} · ${desc.hp}HP</span>`;
+    btn.addEventListener('click', () => {
+      const id = `${desc.typeId.slice(0, 4).toLowerCase()}_${Date.now().toString(36).slice(-3)}`;
+      const params: Record<string, number> = {};
+      for (const p of desc.params) params[p.id] = p.defaultNorm;
+      spawnAndDockModule({
+        id,
+        typeId: desc.typeId,
+        panelFinish: desc.panelFinish,
+        accentColor: stage.activeSwatchHex,
+        rackId: null,
+        position: [0.0, 1.30, -0.25],
+        params
+      });
+      statusReadout.textContent = `ADDED ${desc.title} (${id})`;
+      closePaletteModal();
+    });
+    catalogList.appendChild(btn);
+  }
+}
+
 renderCatalog();
 void (async () => {
   await stage.init(`${BASE}assets/kit`);

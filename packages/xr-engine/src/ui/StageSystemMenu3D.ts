@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { CableVisibilityMode } from '../cables/CableSystem3D.js';
 
 export type StageSystemAction =
   | 'save_scene'
@@ -7,6 +8,10 @@ export type StageSystemAction =
   | 'toggle_groove'
   | 'panic'
   | 'toggle_xr_mode'
+  | 'cycle_cables'
+  | 'open_camera'
+  | 'open_sdk'
+  | 'open_mxr'
   | 'share_stage'
   | 'broadcast_stage'
   | 'close'
@@ -17,17 +22,41 @@ export interface SavedSceneSlotSummary {
   label: string;
 }
 
+export interface StageCameraPresetItem {
+  id: string;
+  label: string;
+}
+
+const CAMERA_PRESETS: readonly StageCameraPresetItem[] = [
+  { id: 'stage', label: 'STAGE OVERVIEW' },
+  { id: 'groove_seq', label: '16X4 SEQUENCER' },
+  { id: 'synth_rack', label: 'SYNTH 7U RACK' },
+  { id: 'speakers', label: 'SPEAKERS 3D' },
+  { id: 'morph_orb', label: 'MORPH ORB' }
+];
+
 interface MenuItemSpec {
   id: string;
   action?: StageSystemAction;
   loadSlotId?: string;
+  cameraPresetId?: string;
   label: string;
   badge?: string;
   accent: string;
   reserved?: boolean;
 }
 
-function buildMainItems(audioPlaying: boolean, xrMode: 'vr' | 'mr'): MenuItemSpec[] {
+function cableBadge(mode: CableVisibilityMode): string {
+  if (mode === 'ghost') return 'GHOST 14%';
+  if (mode === 'plugs_only') return 'PLUGS ONLY';
+  return 'SOLID';
+}
+
+function buildMainItems(
+  audioPlaying: boolean,
+  xrMode: 'vr' | 'mr',
+  cableMode: CableVisibilityMode
+): MenuItemSpec[] {
   return [
     { id: 'save', action: 'save_scene', label: 'SAVE SCENE', badge: 'LOCAL / .MXR', accent: '#2ED573' },
     { id: 'load', action: 'open_load', label: 'LOAD SCENE', badge: 'SLOTS / PRESETS', accent: '#38E8DF' },
@@ -47,6 +76,23 @@ function buildMainItems(audioPlaying: boolean, xrMode: 'vr' | 'mr'): MenuItemSpe
       badge: xrMode === 'vr' ? 'OPAQUE STUDIO' : 'PASSTHROUGH',
       accent: xrMode === 'vr' ? '#38E8DF' : '#2ED573'
     },
+    {
+      id: 'cables',
+      action: 'cycle_cables',
+      label: 'CABLE VISIBILITY',
+      badge: cableBadge(cableMode),
+      accent: '#38E8DF'
+    },
+    {
+      id: 'camera',
+      action: 'open_camera',
+      label: 'CAMERA VIEWS',
+      badge: xrMode === 'mr' ? 'DISABLED IN MR' : 'DESKTOP PRESETS',
+      accent: xrMode === 'mr' ? '#64748B' : '#38E8DF',
+      reserved: xrMode === 'mr'
+    },
+    { id: 'sdk', action: 'open_sdk', label: 'SDK / FAUST', badge: '.WASM / .DSP', accent: '#FFA502' },
+    { id: 'mxr', action: 'open_mxr', label: '.MXR JSON', badge: 'IMPORT / EXPORT', accent: '#E2E8F0' },
     { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'PHASE 4', accent: '#64748B', reserved: true },
     { id: 'broadcast', action: 'broadcast_stage', label: 'BROADCAST DIRECTOR', badge: 'PHASE 4', accent: '#64748B', reserved: true },
     { id: 'close', action: 'close', label: 'CLOSE', accent: '#475569' }
@@ -94,12 +140,13 @@ function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTextu
 export class StageSystemMenu3D {
   readonly group = new THREE.Group();
   readonly buttonMeshes: THREE.Mesh[] = [];
-  private view: 'main' | 'load' = 'main';
+  private view: 'main' | 'load' | 'camera' = 'main';
   private loadSlots: SavedSceneSlotSummary[] = [];
   private hoveredIdx = -1;
   private activeSpecs: MenuItemSpec[] = [];
   private audioPlaying = false;
   private xrMode: 'vr' | 'mr' = 'vr';
+  private cableMode: CableVisibilityMode = 'solid';
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -110,7 +157,7 @@ export class StageSystemMenu3D {
     this.group.renderOrder = 40;
 
     const backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.38, 0.52),
+      new THREE.PlaneGeometry(0.38, 0.59),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -136,7 +183,7 @@ export class StageSystemMenu3D {
     }
 
     const headerMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.34, 0.044),
+      new THREE.PlaneGeometry(0.34, 0.042),
       new THREE.MeshBasicMaterial({
         map: this.headerTex,
         transparent: true,
@@ -144,14 +191,14 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    headerMesh.position.set(0, 0.180, 0.002);
+    headerMesh.position.set(0, 0.214, 0.002);
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
-    // Pre-allocate 9 reusable row meshes
-    for (let i = 0; i < 9; i++) {
+    // Pre-allocate 13 reusable row meshes
+    for (let i = 0; i < 13; i++) {
       const btn = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.34, 0.042),
+        new THREE.PlaneGeometry(0.34, 0.036),
         new THREE.MeshBasicMaterial({
           color: '#ffffff',
           transparent: true,
@@ -159,7 +206,7 @@ export class StageSystemMenu3D {
           depthWrite: false
         })
       );
-      btn.position.set(0, 0.128 - i * 0.047, 0.003);
+      btn.position.set(0, 0.168 - i * 0.0395, 0.003);
       btn.renderOrder = 42;
       this.buttonMeshes.push(btn);
       this.group.add(btn);
@@ -172,7 +219,7 @@ export class StageSystemMenu3D {
     return this.group.visible;
   }
 
-  get currentView(): 'main' | 'load' {
+  get currentView(): 'main' | 'load' | 'camera' {
     return this.view;
   }
 
@@ -186,6 +233,13 @@ export class StageSystemMenu3D {
   openLoadList(slots: SavedSceneSlotSummary[]): void {
     this.view = 'load';
     this.loadSlots = slots.slice(0, 6);
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  openCameraList(): void {
+    this.view = 'camera';
     this.hoveredIdx = -1;
     this.group.visible = true;
     this.rebuildRows();
@@ -221,9 +275,26 @@ export class StageSystemMenu3D {
     if (this.view === 'main') this.rebuildRows();
   }
 
+  setCableMode(mode: CableVisibilityMode): void {
+    if (this.cableMode === mode) return;
+    this.cableMode = mode;
+    if (this.view === 'main') this.rebuildRows();
+  }
+
   private rebuildRows(): void {
     if (this.view === 'main') {
-      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode);
+      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode, this.cableMode);
+    } else if (this.view === 'camera') {
+      this.activeSpecs = [
+        ...CAMERA_PRESETS.map((c) => ({
+          id: `cam_${c.id}`,
+          cameraPresetId: c.id,
+          label: c.label,
+          badge: 'VIEW',
+          accent: '#38E8DF'
+        })),
+        { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
+      ];
     } else {
       this.activeSpecs = [
         ...this.loadSlots.map((s) => ({
@@ -245,7 +316,15 @@ export class StageSystemMenu3D {
       ctx.fillText('STAGE SYSTEM MENU', 10, 22);
       ctx.fillStyle = '#F8FAFC';
       ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(this.view === 'main' ? 'SCENE · PANIC · SHARE' : 'SELECT SCENE TO LOAD', 10, 48);
+      ctx.fillText(
+        this.view === 'main'
+          ? 'SCENE · XR · TOOLS'
+          : this.view === 'camera'
+            ? 'CAMERA PRESETS'
+            : 'SELECT SCENE TO LOAD',
+        10,
+        48
+      );
       this.headerTex.needsUpdate = true;
     }
 

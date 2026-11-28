@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MODULE_CATALOG,
   STAGE_SKINS,
+  XR_ERGONOMICS_SPEC,
   createDefaultStudioStageScene,
   createEmptyStageScene,
   getModuleDescriptor,
@@ -21,7 +22,11 @@ import { ZeroGLocomotion } from '../src/locomotion/ZeroGLocomotion.js';
 import {
   auditModuleLayoutCollisions,
   auditRackPanelOverlaps,
+  computeModulePanelLayout,
   computeRackBottomEdgeY,
+  fitWidenedFaderModules,
+  getModuleWidthM,
+  PANEL_GAP_M,
   findNextOpenSlotOnRack,
   propagateRackTransformToModules,
   solveMagneticModulePlacement
@@ -232,6 +237,59 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     for (const desc of MODULE_CATALOG) {
       expect(auditModuleLayoutCollisions(desc)).toEqual([]);
     }
+  });
+
+  it('fits four long-throw faders per bank and preserves clearance across the rack seam', () => {
+    const scene = createDefaultStudioStageScene();
+    const pitch = XR_ERGONOMICS_SPEC.minKnobPitchMm / 1000;
+    const minTravel = XR_ERGONOMICS_SPEC.faderTravelMm[0] / 1000;
+    const maxTravel = XR_ERGONOMICS_SPEC.faderTravelMm[1] / 1000;
+    const positions: number[] = [];
+    for (const typeId of ['EnvelopeADSR', 'MatrixMixer']) {
+      const module = scene.modules.find((node) => node.typeId === typeId)!;
+      const layout = computeModulePanelLayout(getModuleDescriptor(typeId)!, getModuleWidthM(typeId) - PANEL_GAP_M);
+      expect(layout.faderStrips).toHaveLength(4);
+      for (const strip of layout.faderStrips) {
+        expect(strip.travel).toBeGreaterThanOrEqual(minTravel);
+        expect(strip.travel).toBeLessThanOrEqual(maxTravel);
+        positions.push(module.slotX! + strip.x);
+      }
+      if (typeId === 'MatrixMixer') {
+        const cross = layout.elements.find((element) => element.id === 'cross_tilt')!;
+        expect(cross.x + cross.halfW).toBeLessThan((getModuleWidthM(typeId) - PANEL_GAP_M) / 2);
+        layout.faderStrips.forEach((strip, i) => {
+          const input = layout.elements.find((element) => element.id === `in_${i + 1}`)!;
+          const output = layout.elements.find((element) => element.id === `out_${'abcd'[i]}`)!;
+          expect(input.x).toBe(strip.x);
+          expect(output.x).toBe(strip.x);
+          expect(input.y).toBeGreaterThan(output.y);
+        });
+        expect(cross.x - layout.faderStrips[3]!.x).toBeGreaterThanOrEqual(XR_ERGONOMICS_SPEC.minPrimaryDialPitchMm / 1000);
+      }
+    }
+    positions.sort((a, b) => a - b);
+    for (let i = 1; i < positions.length; i++) {
+      expect(positions[i]! - positions[i - 1]!).toBeGreaterThanOrEqual(pitch - 1e-6);
+    }
+  });
+
+  it('makes room for widened panels in old patches without changing rack order or parameters', () => {
+    const scene = createDefaultStudioStageScene();
+    const rack = scene.racks!.find((entry) => entry.id === 'rack_synth')!;
+    rack.hpWidth = 120;
+    const modules = scene.modules.filter((module) => module.rackId === rack.id);
+    const oldSlots = [-0.4806, -0.3382, -0.178, -0.0534, 0.089, 0.2492, 0.4094];
+    modules.forEach((module, i) => { module.slotX = oldSlots[i]!; });
+    const params = JSON.stringify(modules.map((module) => module.params));
+
+    expect(auditRackPanelOverlaps(scene).length).toBeGreaterThan(0);
+    fitWidenedFaderModules(scene);
+    expect(auditRackPanelOverlaps(scene)).toEqual([]);
+    expect(modules.map((module) => module.slotX)).toEqual(modules.map((module) => module.slotX).sort((a, b) => a! - b!));
+    expect(JSON.stringify(modules.map((module) => module.params))).toBe(params);
+    const fitted = JSON.stringify(scene);
+    fitWidenedFaderModules(scene);
+    expect(JSON.stringify(scene)).toBe(fitted);
   });
 
   it('verifies LeftHandPalette3D uses depth-free overlay materials so scene objects never occlude it', () => {

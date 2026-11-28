@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 import {
   MODULE_CATALOG,
   STUDIO_PALETTE_5,
@@ -16,7 +17,12 @@ export interface PaletteItemSpec {
 
 export type PaletteControlAction = 'prev' | 'next' | 'close';
 
-const ITEMS_PER_PAGE = 6;
+export const PALETTE_WIDTH = 0.46;
+export const PALETTE_COLUMNS = 2;
+export const PALETTE_ROWS = 3;
+const ITEMS_PER_PAGE = PALETTE_COLUMNS * PALETTE_ROWS;
+export const PALETTE_PREVIEW_WIDTH = 0.075;
+export const PALETTE_PREVIEW_HEIGHT = 0.045;
 
 function makeCardTexture(
   item: PaletteItemSpec,
@@ -24,9 +30,7 @@ function makeCardTexture(
   targetRackLabel: string | null
 ): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 176;
+  const canvas = createTextCanvas(320, 176, 0.20 / 0.070);
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = hovered ? '#1E2532' : '#131821';
   ctx.strokeStyle = hovered ? item.accentHex : '#2D3748';
@@ -40,12 +44,12 @@ function makeCardTexture(
   ctx.fillRect(18, 20, 8, 42);
 
   ctx.fillStyle = '#F1F5F9';
-  ctx.font = '800 24px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(item.title.slice(0, 18), 36, 42);
+  ctx.font = textFont(800, 24);
+  drawText(ctx, item.title, 36, 42, 266);
 
   ctx.fillStyle = '#94A3B8';
-  ctx.font = '700 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(item.subtitle, 36, 70);
+  ctx.font = textFont(700, 18);
+  drawText(ctx, item.subtitle, 36, 70);
 
   const canAutoMountToRack =
     Boolean(targetRackLabel) &&
@@ -54,25 +58,24 @@ function makeCardTexture(
     item.typeId !== 'MonitorSpeaker3D';
 
   ctx.fillStyle = canAutoMountToRack ? (hovered ? '#38E8DF' : '#94A3B8') : hovered ? '#E2E8F0' : '#64748B';
-  ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(
+  ctx.font = textFont(600, 15);
+  drawText(
+    ctx,
     canAutoMountToRack
       ? `CLICK: + ${targetRackLabel!.slice(0, 12)} · DRAG: MOVE`
       : 'R-GRIP / CLICK TO PLACE',
     20,
-    146
+    146,
+    156
   );
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = createTextTexture(canvas);
   return tex;
 }
 
 function makeNavBtnTexture(label: string, hovered: boolean): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 160;
-  canvas.height = 56;
+  const canvas = createTextCanvas(160, 56, 0.118 / 0.038);
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = hovered ? '#243044' : '#161D2A';
   ctx.strokeStyle = hovered ? '#38E8DF' : '#334155';
@@ -83,13 +86,12 @@ function makeNavBtnTexture(label: string, hovered: boolean): THREE.CanvasTexture
   ctx.stroke();
 
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = textFont(800, 22);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 80, 29);
+  drawText(ctx, label, 80, 29);
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = createTextTexture(canvas);
   return tex;
 }
 
@@ -138,7 +140,7 @@ export class LeftHandPalette3D {
     ];
 
     this.backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.46, 0.39),
+      new THREE.PlaneGeometry(PALETTE_WIDTH, 0.39),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -153,17 +155,11 @@ export class LeftHandPalette3D {
     this.group.add(this.backPlate);
 
     if (typeof document !== 'undefined') {
-      this.headerCanvas = document.createElement('canvas');
-      this.headerCanvas.width = 512;
-      this.headerCanvas.height = 64;
-      this.headerTex = new THREE.CanvasTexture(this.headerCanvas);
-      this.headerTex.colorSpace = THREE.SRGBColorSpace;
+      this.headerCanvas = createTextCanvas(512, 64, 0.43 / 0.042);
+      this.headerTex = createTextTexture(this.headerCanvas);
 
-      this.tooltipCanvas = document.createElement('canvas');
-      this.tooltipCanvas.width = 640;
-      this.tooltipCanvas.height = 140;
-      this.tooltipTex = new THREE.CanvasTexture(this.tooltipCanvas);
-      this.tooltipTex.colorSpace = THREE.SRGBColorSpace;
+      this.tooltipCanvas = createTextCanvas(640, 140, 0.44 / 0.090);
+      this.tooltipTex = createTextTexture(this.tooltipCanvas);
     } else {
       this.headerCanvas = null;
       this.headerTex = null;
@@ -185,8 +181,8 @@ export class LeftHandPalette3D {
     this.group.add(this.headerMesh);
 
     for (let slot = 0; slot < ITEMS_PER_PAGE; slot++) {
-      const col = slot % 2;
-      const row = Math.floor(slot / 2);
+      const col = slot % PALETTE_COLUMNS;
+      const row = Math.floor(slot / PALETTE_COLUMNS);
       const card = new THREE.Mesh(
         new THREE.PlaneGeometry(0.20, 0.070),
         new THREE.MeshBasicMaterial({
@@ -296,8 +292,9 @@ export class LeftHandPalette3D {
   setHoveredItem(item: PaletteItemSpec | null): void {
     const nextIdx = item ? this.items.indexOf(item) : -1;
     if (nextIdx !== this.hoveredIdx) {
+      const previous = this.hoveredIdx;
       this.hoveredIdx = nextIdx;
-      this.refreshPageVisuals();
+      this.refreshPageVisuals(previous);
     }
     if (!item || !this.group.visible) {
       this.tooltipMesh.visible = false;
@@ -319,11 +316,11 @@ export class LeftHandPalette3D {
       ctx.stroke();
 
       ctx.fillStyle = item.accentHex;
-      ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(`${item.title}  (${item.subtitle})`, 20, 34);
+      ctx.font = textFont(800, 22);
+      drawText(ctx, `${item.title}  (${item.subtitle})`, 20, 34, 600);
 
       ctx.fillStyle = '#E2E8F0';
-      ctx.font = '600 19px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = textFont(600, 19);
       const words = item.description.split(' ');
       let line1 = '';
       let line2 = '';
@@ -334,8 +331,8 @@ export class LeftHandPalette3D {
           line2 = (line2 + ' ' + w).trim();
         }
       }
-      ctx.fillText(line1, 20, 74);
-      if (line2) ctx.fillText(line2.slice(0, 56), 20, 106);
+      drawText(ctx, line1, 20, 74, 600);
+      if (line2) drawText(ctx, line2.slice(0, 56), 20, 106, 600);
       this.tooltipTex.needsUpdate = true;
     }
   }
@@ -348,29 +345,31 @@ export class LeftHandPalette3D {
   }
 
   attachToPose(pos: THREE.Vector3, quat: THREE.Quaternion): void {
+    this.group.scale.setScalar(1);
     this.group.position.copy(pos);
     this.group.quaternion.copy(quat);
   }
 
-  private refreshPageVisuals(): void {
-    if (this.headerCanvas && this.headerTex) {
+  private refreshPageVisuals(previousHover?: number): void {
+    if (previousHover === undefined && this.headerCanvas && this.headerTex) {
       const ctx = this.headerCanvas.getContext('2d')!;
       ctx.clearRect(0, 0, 512, 64);
       if (this.targetRackLabel) {
         ctx.fillStyle = '#38E8DF';
-        ctx.font = '800 20px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText(
+        ctx.font = textFont(800, 20);
+        drawText(
+          ctx,
           `PALETTE P.${this.page + 1}/${this.pageCount} · RACK: ${this.targetRackLabel.slice(0, 12)}`,
           12,
           38
         );
       } else {
         ctx.fillStyle = '#E2E8F0';
-        ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText(`HARDWARE PALETTE   PAGE ${this.page + 1} / ${this.pageCount}`, 12, 38);
+        ctx.font = textFont(800, 22);
+        drawText(ctx, `HARDWARE PALETTE   PAGE ${this.page + 1} / ${this.pageCount}`, 12, 38);
         ctx.fillStyle = '#94A3B8';
-        ctx.font = '700 16px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText('WHEEL / [ ]', 382, 38);
+        ctx.font = textFont(700, 16);
+        drawText(ctx, 'WHEEL / [ ]', 382, 38);
       }
       this.headerTex.needsUpdate = true;
     }
@@ -379,6 +378,7 @@ export class LeftHandPalette3D {
     for (let slot = 0; slot < ITEMS_PER_PAGE; slot++) {
       const mesh = this.cardMeshes[slot]!;
       const itemIdx = base + slot;
+      if (previousHover !== undefined && itemIdx !== previousHover && itemIdx !== this.hoveredIdx) continue;
       const item = this.items[itemIdx];
       if (!item) {
         mesh.visible = false;

@@ -14,6 +14,11 @@ export const ROW_HEIGHT_3U_M = XR_ERGONOMICS_SPEC.rowHeight3UMm / 1000; // 0.225
 export const PANEL_GAP_M = 0.0014; // 1.4mm anti-Z-fighting clearance between adjacent panels
 export const FADER_STRIP_WIDTH_M = 0.038; // Exact width of 03_panel_slotted_fader.glb
 
+export const FADER_SLOT_CENTER_Y = 0.026;
+export const FADER_SLOT_END_CLEARANCE = 0.018;
+export const DEFAULT_FADER_TRAVEL = 0.058;
+export const LONG_FADER_TRAVEL = XR_ERGONOMICS_SPEC.faderTravelMm[0] / 1000;
+
 export interface PanelElementFootprint {
   id: string;
   kind: 'fader' | 'dial' | 'led_button' | 'jack';
@@ -25,14 +30,14 @@ export interface PanelElementFootprint {
 }
 
 export interface ComputedModulePanelLayout {
-  faderStrips: Array<{ paramId: string; paramIndex: number; x: number; stripW: number }>;
+  faderStrips: Array<{ paramId: string; paramIndex: number; x: number; travel: number }>;
   solidStrips: Array<{ x: number; width: number }>;
   elements: PanelElementFootprint[];
 }
 
 export function computeModulePanelLayout(desc: ModuleDescriptor, panelW: number): ComputedModulePanelLayout {
   const elements: PanelElementFootprint[] = [];
-  const faderStrips: Array<{ paramId: string; paramIndex: number; x: number; stripW: number }> = [];
+  const faderStrips: Array<{ paramId: string; paramIndex: number; x: number; travel: number }> = [];
   const solidStrips: Array<{ x: number; width: number }> = [];
 
   if (desc.typeId === 'MatrixSeq16x4') {
@@ -57,14 +62,44 @@ export function computeModulePanelLayout(desc: ModuleDescriptor, panelW: number)
   const dials = desc.params.filter((p) => p.kind === 'dial');
   const buttons = desc.params.filter((p) => p.kind === 'led_button');
 
-  if (faders.length > 0) {
+  if (desc.typeId === 'EnvelopeADSR' || desc.typeId === 'MatrixMixer') {
+    const pitch = XR_ERGONOMICS_SPEC.minKnobPitchMm / 1000;
+    const mixer = desc.typeId === 'MatrixMixer';
+    const center = mixer ? -0.042 : 0.003;
+    faders.forEach((f, i) => {
+      const x = center + (i - 1.5) * pitch;
+      faderStrips.push({
+        paramId: f.id,
+        paramIndex: desc.params.findIndex((p) => p.id === f.id),
+        x,
+        travel: LONG_FADER_TRAVEL
+      });
+      // The track, cap at either end, value/zero mark, glow, and bottom label.
+      elements.push({ id: f.id, kind: 'fader', x, y: 0.018, halfW: 0.028, halfH: 0.071, scale: 1 });
+    });
+    if (mixer) {
+      elements.push({ id: 'cross_tilt', kind: 'dial', x: 0.127, y: 0.049, halfW: 0.030, halfH: 0.03, scale: 0.85 });
+      elements.push({ id: 'bipolar_mode', kind: 'led_button', x: 0.127, y: -0.018, halfW: 0.022, halfH: 0.017, scale: 0.92 });
+      const inputs = desc.ports.filter((port) => port.direction === 'input');
+      const outputs = desc.ports.filter((port) => port.direction === 'output');
+      faderStrips.forEach(({ x }, i) => {
+        elements.push(
+          { id: inputs[i]!.id, kind: 'jack', x, y: -0.067, halfW: 0.013, halfH: 0.013, scale: 1 },
+          { id: outputs[i]!.id, kind: 'jack', x, y: -0.097, halfW: 0.013, halfH: 0.013, scale: 1 }
+        );
+      });
+      return { faderStrips, solidStrips, elements };
+    } else {
+      elements.push({ id: 'loop_mode', kind: 'led_button', x: 0, y: -0.072, halfW: 0.021, halfH: 0.016, scale: 0.92 });
+    }
+  } else if (faders.length > 0) {
     // Partition faceplate cleanly into true through-slot fader strips on left + solid strip on right
     const stripW = Math.min(FADER_STRIP_WIDTH_M, (panelW * 0.62) / faders.length);
     const leftEdge = -panelW * 0.5;
     faders.forEach((f, fi) => {
       const pIdx = desc.params.findIndex((p) => p.id === f.id);
       const fx = leftEdge + (fi + 0.5) * stripW;
-      faderStrips.push({ paramId: f.id, paramIndex: pIdx, x: fx, stripW });
+      faderStrips.push({ paramId: f.id, paramIndex: pIdx, x: fx, travel: DEFAULT_FADER_TRAVEL });
       // Slot spans y in [-0.012, +0.064] + label down to -0.028
       elements.push({ id: f.id, kind: 'fader', x: fx, y: 0.022, halfW: 0.011, halfH: 0.046, scale: 1.0 });
     });
@@ -143,8 +178,11 @@ export function computeModulePanelLayout(desc: ModuleDescriptor, panelW: number)
     const col = pi % jCols;
     const itemsInRow = row === jRows - 1 ? numPorts - row * jCols : jCols;
     const rowPitch = itemsInRow > 1 ? Math.min(jPitch || 0.034, jMaxSpan / (itemsInRow - 1)) : 0;
-    const jx = itemsInRow === 1 ? 0 : (col - (itemsInRow - 1) * 0.5) * rowPitch;
-    const jy = -0.070 - row * 0.025;
+    const adsr = desc.typeId === 'EnvelopeADSR';
+    const jx = adsr
+      ? [-0.097, -0.06, 0.06, 0.097][pi]!
+      : (col - (itemsInRow - 1) * 0.5) * rowPitch;
+    const jy = (adsr ? -0.083 : -0.070) - row * 0.025;
     elements.push({ id: pt.id, kind: 'jack', x: jx, y: jy, halfW: 0.0105, halfH: 0.0105, scale: 1.0 });
   });
 
@@ -546,6 +584,35 @@ export function propagateRackTransformToModules(scene: MxrScene, rack: MxrRack):
       mod.position = rackSlotToWorldPosition(rack, mod.slotX ?? 0);
       mod.rotation = [...rack.rotation] as Vec3;
     }
+  }
+}
+
+export function fitWidenedFaderModules(
+  scene: MxrScene,
+  moduleWidth: (module: MxrModuleNode) => number = (module) => getModuleWidthM(module.typeId)
+): void {
+  for (const rack of scene.racks ?? []) {
+    const modules = scene.modules.filter((module) => module.rackId === rack.id);
+    if (!modules.some((module) => module.typeId === 'EnvelopeADSR' || module.typeId === 'MatrixMixer')) continue;
+    const placed = modules
+      .map((module) => ({ module, x: module.slotX ?? 0, half: moduleWidth(module) / 2 }))
+      .sort((a, b) => a.x - b.x);
+    let right = -Infinity;
+    let moved = false;
+    for (const entry of placed) {
+      const next = Math.max(entry.x, right + entry.half);
+      moved ||= next - entry.x > 1e-6;
+      entry.x = next;
+      right = entry.x + entry.half;
+    }
+    const left = placed[0]!.x - placed[0]!.half;
+    const halfRack = rack.hpWidth * HP_WIDTH_M / 2;
+    if (!moved && left >= -halfRack - 1e-6 && right <= halfRack + 1e-6) continue;
+    rack.hpWidth = Math.max(rack.hpWidth, Math.ceil((right - left - 1e-6) / HP_WIDTH_M));
+    const halfNewRack = rack.hpWidth * HP_WIDTH_M / 2;
+    const offset = THREE.MathUtils.clamp(0, -halfNewRack - left, halfNewRack - right);
+    for (const { module, x } of placed) module.slotX = x + offset;
+    propagateRackTransformToModules(scene, rack);
   }
 }
 

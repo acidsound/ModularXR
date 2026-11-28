@@ -35,9 +35,9 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
     vec3 sky = mix(vec3(0.03, 0.035, 0.05), vec3(0.11, 0.14, 0.19), horizon);
 
     float topSoftbox = smoothstep(0.45 - rough * 0.25, 0.88, R.y)
-                     * smoothstep(0.65, 0.12, abs(R.x));
-    float leftStrip  = smoothstep(0.42, 0.82, -R.x) * smoothstep(-0.25, 0.55, R.y) * smoothstep(0.85, 0.35, R.y);
-    float rightStrip = smoothstep(0.42, 0.82,  R.x) * smoothstep(-0.25, 0.55, R.y) * smoothstep(0.85, 0.35, R.y);
+                     * (1.0 - smoothstep(0.12, 0.65, abs(R.x)));
+    float leftStrip  = smoothstep(0.42, 0.82, -R.x) * smoothstep(-0.25, 0.55, R.y) * (1.0 - smoothstep(0.35, 0.85, R.y));
+    float rightStrip = smoothstep(0.42, 0.82,  R.x) * smoothstep(-0.25, 0.55, R.y) * (1.0 - smoothstep(0.35, 0.85, R.y));
 
     vec3 env = sky;
     env += vec3(1.15, 1.22, 1.32) * topSoftbox * mix(1.35, 0.35, rough);
@@ -61,7 +61,7 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
   void main() {
     if (uContactAO > 0.5) {
       float rad = length(vUv - vec2(0.5)) * 2.0;
-      float ao = smoothstep(0.96, 0.44, rad) * 0.68;
+      float ao = (1.0 - smoothstep(0.44, 0.96, rad)) * 0.68;
       gl_FragColor = vec4(vec3(0.01, 0.012, 0.016), ao);
       return;
     }
@@ -189,8 +189,8 @@ export const CONTAINED_CABLE_FS = /* glsl */ `
     float signedR = clamp(dot(N, B), -1.0, 1.0);
     float absR = abs(signedR);
 
-    float endFade = smoothstep(0.010, 0.055, vUv.x) * smoothstep(0.990, 0.945, vUv.x);
-    float coreMask = smoothstep(0.64, 0.46, absR) * endFade;
+    float endFade = smoothstep(0.010, 0.055, vUv.x) * (1.0 - smoothstep(0.945, 0.990, vUv.x));
+    float coreMask = (1.0 - smoothstep(0.46, 0.64, absR)) * endFade;
 
     float act = clamp(uActivity, 0.0, 1.0);
     float amp = clamp(uRippleAmp * (0.45 + 0.75 * abs(uSignal)), 0.12, 1.0) * act;
@@ -199,7 +199,7 @@ export const CONTAINED_CABLE_FS = /* glsl */ `
     float waveCenter = clamp((w1 + w2) * amp, -0.34, 0.34);
     float waveDist = abs(signedR - waveCenter);
     float filament = exp(-waveDist * mix(11.0, 19.0, act)) * coreMask;
-    float coreGlow = smoothstep(0.58, 0.05, absR) * mix(0.08, 0.24 + 0.34 * amp, act) * coreMask;
+    float coreGlow = (1.0 - smoothstep(0.05, 0.58, absR)) * mix(0.08, 0.24 + 0.34 * amp, act) * coreMask;
 
     float rim = pow(absR, 3.0);
     vec3 L = normalize(vec3(0.35, 0.9, 0.55));

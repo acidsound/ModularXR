@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 
 export type ContextMenuAction = 'rename' | 'duplicate' | 'delete' | 'close';
 
@@ -17,9 +18,7 @@ const MENU_ACTIONS: readonly { action: ContextMenuAction; label: string; accent:
 
 function makeMenuBtnTexture(label: string, accent: string, hovered: boolean, enabled: boolean): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 72;
+  const canvas = createTextCanvas(320, 72, 0.24 / 0.044);
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = !enabled ? '#10141C' : hovered ? '#222B3A' : '#151B26';
   ctx.strokeStyle = !enabled ? '#1E2530' : hovered ? accent : '#2D3748';
@@ -33,12 +32,11 @@ function makeMenuBtnTexture(label: string, accent: string, hovered: boolean, ena
   ctx.fillRect(16, 18, 6, 36);
 
   ctx.fillStyle = enabled ? '#F8FAFC' : '#475569';
-  ctx.font = '800 24px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = textFont(800, 24);
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 36, 37);
+  drawText(ctx, label, 36, 37);
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = createTextTexture(canvas);
   return tex;
 }
 
@@ -72,11 +70,8 @@ export class ObjectContextMenu3D {
     this.group.add(backPlate);
 
     if (typeof document !== 'undefined') {
-      this.headerCanvas = document.createElement('canvas');
-      this.headerCanvas.width = 384;
-      this.headerCanvas.height = 64;
-      this.headerTex = new THREE.CanvasTexture(this.headerCanvas);
-      this.headerTex.colorSpace = THREE.SRGBColorSpace;
+      this.headerCanvas = createTextCanvas(384, 64, 0.25 / 0.042);
+      this.headerTex = createTextTexture(this.headerCanvas);
     } else {
       this.headerCanvas = null;
       this.headerTex = null;
@@ -148,8 +143,9 @@ export class ObjectContextMenu3D {
 
   setHoveredAction(action: ContextMenuAction | null): void {
     if (action === this.hoveredAction) return;
+    const previous = this.hoveredAction;
     this.hoveredAction = action;
-    this.refreshButtons();
+    this.refreshButtons(previous);
   }
 
   private refreshVisuals(): void {
@@ -157,18 +153,19 @@ export class ObjectContextMenu3D {
       const ctx = this.headerCanvas.getContext('2d')!;
       ctx.clearRect(0, 0, 384, 64);
       ctx.fillStyle = '#38E8DF';
-      ctx.font = '800 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(this.target.kind.toUpperCase(), 12, 22);
+      ctx.font = textFont(800, 18);
+      drawText(ctx, this.target.kind.toUpperCase(), 12, 22);
       ctx.fillStyle = '#F8FAFC';
-      ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(this.target.label.slice(0, 22), 12, 48);
+      ctx.font = textFont(800, 22);
+      drawText(ctx, this.target.label, 12, 48, 360);
       this.headerTex.needsUpdate = true;
     }
     this.refreshButtons();
   }
 
-  private refreshButtons(): void {
+  private refreshButtons(previousHover?: ContextMenuAction | null): void {
     MENU_ACTIONS.forEach((spec, idx) => {
+      if (previousHover !== undefined && spec.action !== this.hoveredAction && spec.action !== previousHover) return;
       const mesh = this.buttonMeshes[idx]!;
       const enabled = this.isActionEnabled(spec.action);
       const mat = mesh.material as THREE.MeshBasicMaterial;

@@ -27,7 +27,8 @@ const WASM_URL = `${BASE}audio-worklet/dsp-core.wasm`;
 
 const canvas = document.getElementById('xr-stage-canvas') as HTMLCanvasElement;
 const audioBtn = document.getElementById('audio-btn') as HTMLButtonElement;
-const xrBtn = document.getElementById('xr-btn') as HTMLButtonElement;
+const vrBtn = document.getElementById('vr-btn') as HTMLButtonElement;
+const mrBtn = document.getElementById('mr-btn') as HTMLButtonElement;
 const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
 const redoBtn = document.getElementById('redo-btn') as HTMLButtonElement;
 const menuBtn = document.getElementById('menu-btn') as HTMLButtonElement;
@@ -97,7 +98,9 @@ function writeSavedScene(sc: MxrScene): string {
   return `SAVED "${label}"`;
 }
 
+const telemetryFrame = createEmptyTelemetryFrame();
 const stage = new ModularXRStage(canvas, {
+  onReadTelemetry: () => host.running && host.readTelemetry(telemetryFrame) ? telemetryFrame : null,
   onParamChange: (nodeId, paramId, normalized) => {
     host.setParam(nodeId, paramId, normalized);
   },
@@ -236,13 +239,29 @@ audioBtn.addEventListener('click', async () => {
   }
 });
 
-xrBtn.addEventListener('click', async () => {
-  const mode = stage.getXrMode().toUpperCase();
-  const ok = await stage.enterWebXR();
-  statusReadout.textContent = ok
-    ? `WEBXR ${mode} SESSION ACTIVE`
-    : `WEBXR ${mode} NOT DETECTED (DESKTOP 3D ACTIVE)`;
-});
+void navigator.xr?.isSessionSupported('immersive-vr').then((supported) => {
+  document.documentElement.classList.toggle('immersive-vr-supported', supported);
+}).catch(() => {});
+
+async function enterImmersiveMode(mode: 'vr' | 'mr'): Promise<void> {
+  vrBtn.disabled = true;
+  mrBtn.disabled = true;
+  const label = mode.toUpperCase();
+  try {
+    const ok = await stage.enterWebXR(mode);
+    statusReadout.textContent = ok
+      ? `WEBXR ${label} SESSION ACTIVE`
+      : `WEBXR ${label} UNAVAILABLE`;
+  } catch (err) {
+    statusReadout.textContent = `WEBXR ${label}: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    vrBtn.disabled = false;
+    mrBtn.disabled = false;
+  }
+}
+
+vrBtn.addEventListener('click', () => { void enterImmersiveMode('vr'); });
+mrBtn.addEventListener('click', () => { void enterImmersiveMode('mr'); });
 
 undoBtn.addEventListener('click', () => {
   stage.undo();
@@ -396,20 +415,6 @@ compileFaustBtn.addEventListener('click', async () => {
   }
 });
 
-const telemetryFrame = createEmptyTelemetryFrame();
-function updateTelemetryHud(): void {
-  if (host.running && host.readTelemetry(telemetryFrame)) {
-    stage.pushTelemetry(
-      telemetryFrame.rmsL,
-      telemetryFrame.rmsR,
-      telemetryFrame.peakL,
-      telemetryFrame.peakR,
-      telemetryFrame.portVoltages
-    );
-  }
-  requestAnimationFrame(updateTelemetryHud);
-}
-
 function renderCatalog(): void {
   catalogList.innerHTML = '';
 
@@ -453,5 +458,4 @@ renderCatalog();
 void (async () => {
   await stage.init(`${BASE}assets/kit`);
   stage.loadScene(scene, true);
-  requestAnimationFrame(updateTelemetryHud);
 })();

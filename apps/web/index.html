@@ -80,7 +80,10 @@
 
     <header class="hud-top">
       <button id="audio-btn" class="btn btn-icon btn-primary" type="button" title="Play / Stop Groove">▶</button>
-      <button id="xr-btn" class="btn btn-icon" type="button" title="Enter WebXR (VR / MR)">XR</button>
+      <div class="hud-group xr-entry" role="group" aria-label="Immersive mode">
+        <button id="vr-btn" class="btn btn-icon" type="button" title="Enter virtual reality">VR</button>
+        <button id="mr-btn" class="btn btn-icon" type="button" title="Enter mixed reality passthrough">MR</button>
+      </div>
       <button id="undo-btn" class="btn btn-icon" type="button" disabled title="Undo (Cmd/Ctrl+Z or XR A)">↶</button>
       <button id="redo-btn" class="btn btn-icon" type="button" disabled title="Redo (Cmd/Ctrl+Shift+Z or XR B)">↷</button>
       <button id="menu-btn" class="btn btn-icon" type="button" title="Stage System / Object Menu (M or XR X)">☰</button>

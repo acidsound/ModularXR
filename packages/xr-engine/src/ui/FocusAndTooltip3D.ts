@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 
 function buildCornerBracketGeometry(halfW: number, halfH: number, leg: number): THREE.BufferGeometry {
   const l = Math.min(leg, halfW * 0.7, halfH * 0.7);
@@ -53,12 +54,9 @@ export class FocusAndValueHUD3D {
     this.bracket.visible = false;
 
     if (typeof document !== 'undefined') {
-      this.badgeCanvas = document.createElement('canvas');
-      this.badgeCanvas.width = 384;
-      this.badgeCanvas.height = 88;
+      this.badgeCanvas = createTextCanvas(384, 88, 0.135 / 0.031);
       this.badgeCtx = this.badgeCanvas.getContext('2d');
-      this.badgeTex = new THREE.CanvasTexture(this.badgeCanvas);
-      this.badgeTex.colorSpace = THREE.SRGBColorSpace;
+      this.badgeTex = createTextTexture(this.badgeCanvas);
     } else {
       this.badgeCanvas = null;
       this.badgeCtx = null;
@@ -136,14 +134,14 @@ export class FocusAndValueHUD3D {
       ctx.stroke();
 
       ctx.fillStyle = '#9AA6B8';
-      ctx.font = '700 20px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = textFont(700, 20);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(titleText.slice(0, 22), 20, 28);
+      drawText(ctx, titleText.slice(0, 22), 20, 28);
 
       ctx.fillStyle = '#F8FAFC';
-      ctx.font = '800 28px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(valueText.slice(0, 20), 20, 60);
+      ctx.font = textFont(800, 28);
+      drawText(ctx, valueText.slice(0, 20), 20, 60);
       this.badgeTex.needsUpdate = true;
     }
 

@@ -24,6 +24,8 @@ import {
   createZeroGSpaceDustMotes,
   installStudioSoftboxEnvironment
 } from './environment/studioHdri.js';
+import type { TelemetryFrame } from '@modularxr/audio-host';
+import { XrControlGesture, XrControlPicker, type XrControlHit } from './input/XrControlGesture.js';
 import { UndoRedoManager } from './history/UndoRedoManager.js';
 import {
   ZeroGLocomotion,
@@ -38,12 +40,15 @@ import {
   HP_WIDTH_M,
   ROW_HEIGHT_3U_M,
   findNextOpenSlotOnRack,
+  fitWidenedFaderModules,
+  getModuleWidthM,
   propagateRackTransformToModules,
   solveMagneticModulePlacement
 } from './rack/PlacementSolver.js';
 import { createNeonFloorGridMaterial } from './shaders/materials.js';
 import { FocusAndValueHUD3D } from './ui/FocusAndTooltip3D.js';
-import { LeftHandPalette3D, type PaletteItemSpec } from './ui/LeftHandPalette3D.js';
+import { PalettePreview3D } from './ui/PalettePreview3D.js';
+import { LeftHandPalette3D, PALETTE_WIDTH, type PaletteItemSpec } from './ui/LeftHandPalette3D.js';
 import {
   ObjectContextMenu3D,
   type ContextMenuAction,
@@ -66,6 +71,7 @@ export type CameraPresetId =
   | 'btn_vu_macro';
 
 export interface StageCallbacks {
+  onReadTelemetry?: () => TelemetryFrame | null;
   onParamChange?: (nodeId: string, paramId: string, normalized: number) => void;
   onSeqStepChange?: (nodeId: string, row: number, step: number, state: number) => void;
   onSeqLinkChange?: (fromNode: string, toNode: string, mode: 0 | 1 | 2) => void;
@@ -101,6 +107,7 @@ interface ActiveCableOperation {
   anchorJack: JackWorldBinding;
   clickToClickLatched: boolean;
   colorHex: string;
+  xrControllerIndex?: number;
   relocatingCable?: MxrCable;
   relocatingMovingEnd?: 'from' | 'to';
 }
@@ -137,6 +144,7 @@ export class ModularXRStage {
   readonly cables3D: CableSystem3D;
   readonly focusHud = new FocusAndValueHUD3D();
   readonly palette3D = new LeftHandPalette3D();
+  private palettePreview: PalettePreview3D | null = null;
   readonly contextMenu3D = new ObjectContextMenu3D();
   readonly systemMenu3D = new StageSystemMenu3D();
   readonly keyboard3D = new VirtualKeyboard3D();
@@ -209,6 +217,13 @@ export class ModularXRStage {
   private latestPeakR = 0;
 
   private xrControllers: THREE.Group[] = [];
+  private xrGrips: THREE.Group[] = [];
+  private readonly xrControlPicker = new XrControlPicker();
+  private xrControlBlockers: THREE.Object3D[] = [];
+  private readonly xrGestures: Array<XrControlGesture | null> = [null, null];
+  private readonly xrMenuPress = [false, false];
+  private readonly xrControlGlows: Array<THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>> = [];
+  private xrControlHistoryOpen = false;
   private xrGripInputSources: (XRInputSource | null)[] = [null, null];
   private xrStickLatched = false;
   private xrRightStickLatched = false;
@@ -341,6 +356,7 @@ export class ModularXRStage {
   }
 
   undo(): boolean {
+    this.finishXrControlHistory();
     this.cancelActiveCableOp();
     const res = this.history.undo();
     if (!res) {
@@ -356,6 +372,7 @@ export class ModularXRStage {
   }
 
   redo(): boolean {
+    this.finishXrControlHistory();
     this.cancelActiveCableOp();
     const res = this.history.redo();
     if (!res) {
@@ -417,6 +434,42 @@ export class ModularXRStage {
   private setupWebXRControllers(): void {
     for (let i = 0; i < 2; i++) {
       const ctrl = this.renderer.xr.getController(i);
+      const grip = this.renderer.xr.getControllerGrip(i);
+      this.locomotion.rigGroup.add(grip);
+      this.xrGrips.push(grip);
+      const glow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color() },
+          uDial: { value: 0 }
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          uniform float uDial;
+          varying vec2 vUv;
+          void main() {
+            vec2 p = abs(vUv * 2.0 - 1.0);
+            float radius = mix(max(p.x, p.y), length(p), uDial);
+            float edge = abs(radius - 0.78);
+            float opacity = 0.32 * (1.0 - smoothstep(0.02, 0.29, edge))
+                          + 0.65 * (1.0 - smoothstep(0.02, 0.10, edge));
+            gl_FragColor = vec4(uColor, opacity);
+            #include <colorspace_fragment>
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false
+      }));
+      glow.visible = false;
+      glow.position.z = 0.006;
+      this.xrControlGlows.push(glow);
       const rayGeom = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(0, 0, 0),
         new THREE.Vector3(0, 0, -1.8)
@@ -438,6 +491,10 @@ export class ModularXRStage {
       });
       ctrl.addEventListener('disconnected', () => {
         this.xrGripInputSources[i] = null;
+        if (this.activeCableOp?.xrControllerIndex === i) this.cancelActiveCableOp();
+        this.xrMenuPress[i] = false;
+        this.releaseXrControl(i);
+        this.showXrControlGlow(i, null, false);
       });
 
       ctrl.addEventListener('squeezestart', () => {
@@ -447,8 +504,12 @@ export class ModularXRStage {
           this.callbacks.onStatusReadout?.(open ? 'LEFT-GRIP: PALETTE OPEN' : 'LEFT-GRIP: PALETTE CLOSED');
           return;
         }
+        if (this.xrGestures.some(Boolean)) return;
         this.aimRayFromController(ctrl);
-        if (this.beginXrRightGrip()) return;
+        if (this.beginXrRightGrip()) {
+          if (this.activeCableOp?.mode === 'relocate_cable') this.activeCableOp.xrControllerIndex = i;
+          return;
+        }
 
         this.xrLocomotionGrab = true;
         ctrl.getWorldPosition(this.tmpVecA);
@@ -477,20 +538,39 @@ export class ModularXRStage {
       });
 
       ctrl.addEventListener('selectstart', () => {
-        // Modal 3D menus run on 'select' (official WebXR user-activation event for audio & session switching)
-        if (this.systemMenu3D.isOpen || this.contextMenu3D.isOpen) return;
+        // Menus that need user activation run on select.
+        this.xrMenuPress[i] = this.systemMenu3D.isOpen || this.contextMenu3D.isOpen;
+        if (this.xrMenuPress[i]) return;
         this.aimRayFromController(ctrl);
-        this.triggerPrimaryHit(false);
+        const hit = this.findXrControl(i);
+        if (hit && this.currentScene) {
+          if (!this.xrGestures.some((gesture) => gesture?.control === hit.control)) {
+            this.xrGestures[i] = new XrControlGesture(hit, this.raycaster.ray, this.getXrControlRotation(i));
+            this.selectModuleById(hit.control.nodeId);
+            this.showXrControlGlow(i, hit.control, true);
+          }
+          return;
+        }
+        this.finishXrControlHistory();
+        this.triggerPrimaryHit(false, undefined, i);
       });
 
       ctrl.addEventListener('select', () => {
-        if (!this.systemMenu3D.isOpen && !this.contextMenu3D.isOpen) return;
+        if (!this.xrMenuPress[i] || (!this.systemMenu3D.isOpen && !this.contextMenu3D.isOpen)) return;
+        this.finishXrControlHistory();
         this.aimRayFromController(ctrl);
         this.triggerPrimaryHit(false);
       });
 
       ctrl.addEventListener('selectend', () => {
-        if (this.activeCableOp?.mode === 'new_cable' && !this.activeCableOp.clickToClickLatched) {
+        this.xrMenuPress[i] = false;
+        if (this.xrGestures[i]) {
+          if (ctrl.visible) this.updateXrControl(i);
+          this.releaseXrControl(i);
+          return;
+        }
+        if (this.activeCableOp?.mode === 'new_cable' &&
+            this.activeCableOp.xrControllerIndex === i && !this.activeCableOp.clickToClickLatched) {
           this.aimRayFromController(ctrl);
           const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
           const target = this.findTargetJackFromRay(targetDir);
@@ -503,6 +583,105 @@ export class ModularXRStage {
         }
       });
     }
+  }
+
+  private getXrControlRotation(index: number): THREE.Quaternion {
+    const grip = this.xrGrips[index]!;
+    return (grip.visible ? grip : this.xrControllers[index]!).getWorldQuaternion(this.tmpQuat);
+  }
+
+  private findXrControl(index: number): XrControlHit | null {
+    const source = this.xrGripInputSources[index];
+    if (!source?.gamepad || source.hand || !this.xrControllers[index]?.visible ||
+        this.paintMode || this.keyboard3D.isOpen || this.contextMenu3D.isOpen || this.systemMenu3D.isOpen ||
+        this.activeCableOp || this.xrMovingRackId || this.xrMovingModuleId || this.xrLocomotionGrab) return null;
+    if (this.palette3D.isOpen &&
+        (this.raycaster.intersectObjects(this.palette3D.navMeshes, false).length ||
+         this.raycaster.intersectObjects(this.palette3D.cardMeshes, false).length)) return null;
+    return this.xrControlPicker.pick(this.raycaster, this.builder.controlsByKey, this.xrControlBlockers);
+  }
+
+  private showXrControlGlow(index: number, control: InteractiveControl3D | null, held: boolean): void {
+    const glow = this.xrControlGlows[index]!;
+    const xr = control?.xr;
+    glow.visible = Boolean(xr);
+    if (!xr) {
+      glow.removeFromParent();
+      return;
+    }
+    if (glow.parent !== xr.glowAnchor) xr.glowAnchor.add(glow);
+    glow.scale.set(...xr.glowSize, 1);
+    glow.material.uniforms.uColor!.value.set(held ? '#FF3B5C' : '#00C8FF');
+    glow.material.uniforms.uDial!.value = xr.travel === undefined ? 1 : 0;
+  }
+
+  private finishXrControlHistory(): void {
+    if (!this.xrControlHistoryOpen || !this.currentScene) return;
+    this.xrControlHistoryOpen = false;
+    if (this.history.commitTransaction(this.currentScene)) {
+      this.notifyHistory();
+      this.callbacks.onSceneMutated?.();
+    }
+  }
+
+  private releaseXrControl(index: number): void {
+    if (!this.xrGestures[index]) return;
+    this.xrGestures[index] = null;
+    this.showXrControlGlow(index, null, false);
+    if (!this.xrGestures.some(Boolean)) this.finishXrControlHistory();
+  }
+
+  private clearXrControls(): void {
+    this.releaseXrControl(0);
+    this.releaseXrControl(1);
+    this.showXrControlGlow(0, null, false);
+    this.showXrControlGlow(1, null, false);
+    this.xrMenuPress.fill(false);
+  }
+
+  private applyXrControlValue(control: InteractiveControl3D, value: number): void {
+    const mod = this.currentScene?.modules.find((m) => m.id === control.nodeId);
+    if (!this.currentScene || !mod || value === control.value) return;
+    if (!this.xrControlHistoryOpen) {
+      this.history.beginTransaction(this.currentScene, 'XR CONTROLS');
+      this.xrControlHistoryOpen = true;
+    }
+    control.value = value;
+    control.updateVisual(value);
+    mod.params[control.paramId] = value;
+    this.callbacks.onParamChange?.(control.nodeId, control.paramId, value);
+  }
+
+  private updateXrControl(index: number): InteractiveControl3D | null {
+    const ctrl = this.xrControllers[index]!;
+    if (!this.xrGripInputSources[index] || !ctrl.visible) {
+      this.releaseXrControl(index);
+      this.showXrControlGlow(index, null, false);
+      return null;
+    }
+    this.aimRayFromController(ctrl);
+    const gesture = this.xrGestures[index];
+    if (gesture) {
+      this.applyXrControlValue(gesture.control, gesture.sample(this.raycaster.ray, this.getXrControlRotation(index)));
+      return gesture.control;
+    }
+    const target = this.findXrControl(index)?.control;
+    const available = target && !this.xrGestures.some((held) => held?.control === target) ? target : null;
+    this.showXrControlGlow(index, available, false);
+    return available;
+  }
+
+  private resetHeldXrControl(index: number, source: XRInputSource | null | undefined): boolean {
+    const gesture = this.xrGestures[index];
+    if (!gesture) return false;
+    const control = gesture.control;
+    this.applyXrControlValue(control, control.defaultValue);
+    gesture.rebaseValue();
+    const actuator = (source?.gamepad as (Gamepad & {
+      hapticActuators?: Array<{ pulse?: (v: number, d: number) => void }>
+    }) | undefined)?.hapticActuators?.[0];
+    actuator?.pulse?.(0.55, 28);
+    return true;
   }
 
   private aimRayFromController(ctrl: THREE.Group): void {
@@ -544,13 +723,13 @@ export class ModularXRStage {
     }
 
     // 3. Grip on a Rack ear handle
-    const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
-    if (rHits.length > 0) {
-      const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
+    const rackHit = this.findRackHit(true);
+    if (rackHit) {
+      const rid = String(rackHit.object.userData.rackGrabId ?? '');
       if (rid) {
         this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
         this.xrMovingRackId = rid;
-        this.xrMoveDist = Math.max(0.3, Math.min(1.6, rHits[0]!.distance));
+        this.xrMoveDist = Math.max(0.3, Math.min(1.6, rackHit.distance));
         this.selectRackById(rid);
         this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
         return true;
@@ -878,6 +1057,14 @@ export class ModularXRStage {
     });
   }
 
+  private findRackHit(handlesOnly = false): THREE.Intersection | undefined {
+    const targets = handlesOnly ? this.builder.rackGrabMeshes : this.builder.rackFocusMeshes;
+    const hit = this.raycaster.intersectObjects(targets, false)[0];
+    if (!hit) return undefined;
+    const panel = this.raycaster.intersectObjects(this.builder.rackModuleFaceMeshes, false)[0];
+    return panel && panel.distance < hit.distance ? undefined : hit;
+  }
+
   private resolveHoveredEntityFromRay(): SelectedStageEntity | null {
     if (!this.currentScene) return null;
 
@@ -889,7 +1076,7 @@ export class ModularXRStage {
       if (c) return { kind: 'cable', id: c.id, label: `${c.fromNode}.${c.fromPort} -> ${c.toNode}.${c.toPort}` };
     }
 
-    const ctrlHits = this.raycaster.intersectObjects(this.builder.controls.map((c) => c.hitMesh), false);
+    const ctrlHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
     if (ctrlHits.length > 0) {
       const ctrl = this.builder.controlsByKey.get(String(ctrlHits[0]!.object.userData.controlKey ?? ''));
       if (ctrl) {
@@ -905,19 +1092,10 @@ export class ModularXRStage {
       if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id };
     }
 
-    const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
-    if (rHits.length > 0) {
-      const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
-      const rack = this.currentScene.racks?.find((r) => r.id === rid);
-      if (rack) return { kind: 'rack', id: rack.id, label: rack.title };
-    }
-
-    const rBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
-    if (rBodyHits.length > 0) {
-      const rid = String(rBodyHits[0]!.object.userData.rackBodyId ?? '');
-      const rack = this.currentScene.racks?.find((r) => r.id === rid);
-      if (rack) return { kind: 'rack', id: rack.id, label: rack.title };
-    }
+    const rackHit = this.findRackHit();
+    const rackId = rackHit?.object.userData.rackFocusId ?? rackHit?.object.userData.rackGrabId;
+    const rack = this.currentScene.racks?.find((r) => r.id === rackId);
+    if (rack) return { kind: 'rack', id: rack.id, label: rack.title };
 
     return null;
   }
@@ -965,7 +1143,7 @@ export class ModularXRStage {
       // No hovered/targeted object -> open Stage System Menu (Save, Load, New Empty, Panic, Share/Broadcast)
       this.contextMenu3D.close();
       this.systemMenu3D.openMain();
-      this.positionOverlayBillboard(this.systemMenu3D.group, 0.0, 0.02, -0.64);
+      this.positionSystemMenu();
       this.callbacks.onStatusReadout?.('STAGE SYSTEM MENU OPEN');
       return true;
     }
@@ -976,6 +1154,24 @@ export class ModularXRStage {
     this.positionOverlayBillboard(this.contextMenu3D.group, 0.0, 0.02, -0.62);
     this.callbacks.onStatusReadout?.(`MENU: ${target.label}`);
     return true;
+  }
+
+  private positionDesktopPalette(): void {
+    const distance = 0.72;
+    const halfView = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * distance * this.camera.aspect;
+    const edge = Math.max(0.008, halfView - 0.014);
+    const halfWidth = PALETTE_WIDTH / 2;
+    const scale = Math.min(1, edge / halfWidth);
+    this.palette3D.group.scale.setScalar(scale);
+    this.positionOverlayBillboard(this.palette3D.group, Math.max(-0.28, -edge + halfWidth * scale), -0.02, -distance);
+  }
+
+  private positionSystemMenu(): void {
+    if (this.renderer.xr.isPresenting) {
+      this.positionOverlayBillboard(this.systemMenu3D.group, 0, 0.02, -0.64);
+    } else {
+      this.positionOverlayBillboard(this.systemMenu3D.group, 0, 0.055, -0.86);
+    }
   }
 
   private positionOverlayBillboard(group: THREE.Group, ox: number, oy: number, oz: number): void {
@@ -1147,7 +1343,7 @@ export class ModularXRStage {
   togglePalette(open?: boolean): boolean {
     const next = this.palette3D.toggle(open);
     if (next && !this.renderer.xr.isPresenting) {
-      this.positionOverlayBillboard(this.palette3D.group, -0.28, -0.02, -0.72);
+      this.positionDesktopPalette();
     }
     return next;
   }
@@ -1433,6 +1629,7 @@ export class ModularXRStage {
 
   async init(assetBaseUrl = '/assets/kit'): Promise<void> {
     await this.kit.preloadAll(assetBaseUrl);
+    this.palettePreview = new PalettePreview3D(this.palette3D, this.kit, this.mats);
     this.resize();
     window.addEventListener('resize', this.resize);
     this.renderer.setAnimationLoop(this.tick);
@@ -1452,16 +1649,33 @@ export class ModularXRStage {
   }
 
   loadScene(mxrScene: MxrScene, resetHistory = false): void {
+    this.clearXrControls();
+    fitWidenedFaderModules(mxrScene, (module) => getModuleWidthM(module.typeId, this.customManifests.get(module.typeId)?.hpWidth));
     this.currentScene = mxrScene;
     if (resetHistory) {
       this.history.clear();
       this.notifyHistory();
     }
-    this.builder.rebuildScene(mxrScene, this.customManifests);
+    this.rebuildStageControls(mxrScene);
     this.cables3D.syncCables(mxrScene.cables, this.builder.jackMap, true);
     this.setStageSkin(mxrScene.stageSkinId ?? this.activeSkinId);
     this.syncControlsFromScene();
     this.syncTargetRackUI();
+  }
+
+  private rebuildStageControls(scene: MxrScene): void {
+    this.clearXrControls();
+    this.builder.rebuildScene(scene, this.customManifests);
+    this.xrControlPicker.setControls(this.builder.controls);
+    this.xrControlBlockers = [
+      ...this.builder.rackModuleFaceMeshes,
+      ...this.builder.rackBodyMeshes,
+      ...this.builder.rackFocusMeshes,
+      ...this.builder.stepPadHitMeshes,
+      ...this.builder.jackHitMeshes,
+      ...this.builder.controls.filter((control) => control.kind === 'led_button').map((control) => control.hitMesh)
+    ];
+    this.scene.updateMatrixWorld(true);
   }
 
   syncControlsFromScene(): void {
@@ -1622,7 +1836,7 @@ export class ModularXRStage {
         for (const c of this.currentScene.cables) {
           c.color = remapColor(c.color);
         }
-        this.builder.rebuildScene(this.currentScene, this.customManifests);
+        this.rebuildStageControls(this.currentScene);
         this.cables3D.syncCables(this.currentScene.cables, this.builder.jackMap, true);
         this.syncControlsFromScene();
       }
@@ -1651,17 +1865,23 @@ export class ModularXRStage {
     if (!xr) return false;
     const mode = modeOverride ?? this.xrMode;
     const sessionMode: XRSessionMode = mode === 'mr' ? 'immersive-ar' : 'immersive-vr';
-    const supported = await xr.isSessionSupported(sessionMode).catch(() => false);
-    if (!supported) return false;
-
     const existing = this.renderer.xr.getSession();
     if (existing) {
+      const supported = await xr.isSessionSupported(sessionMode).catch(() => false);
+      if (!supported) return false;
       await existing.end().catch(() => {});
     }
 
-    const session = await xr.requestSession(sessionMode, {
-      optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
-    });
+    let session: XRSession;
+    try {
+      session = await xr.requestSession(sessionMode, {
+        optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotSupportedError') return false;
+      throw err;
+    }
+    this.setXrMode(mode);
     this.camPresetLerping = false;
     this.locomotion.velocity.set(0, 0, 0);
     // In WebXR local-floor, HMD eye height (~1.55-1.65m) adds on top of rigGroup.y:
@@ -1669,6 +1889,7 @@ export class ModularXRStage {
     this.locomotion.rigGroup.position.set(0, 0, 0.18);
     this.applyStageBackdrop(mode);
     session.addEventListener('end', () => {
+      this.clearXrControls();
       this.applyStageBackdrop('vr');
       this.locomotion.rigGroup.position.set(0, 1.34, 0.52);
     });
@@ -1846,25 +2067,6 @@ export class ModularXRStage {
       }
     }
 
-    const rackHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
-    if (rackHits.length > 0) {
-      const rid = String(rackHits[0]!.object.userData.rackGrabId ?? '');
-      if (rid) {
-        const rack = this.currentScene?.racks?.find((r) => r.id === rid);
-        this.focusedRackId = rid;
-        this.syncTargetRackUI();
-        this.focusHud.showOnTarget(
-          rackHits[0]!.object,
-          this.camera,
-          `RACK ${(rack?.title ?? rid).toUpperCase()}`,
-          'DRAG / GRIP MOVE · CLICK: FOCUS · M: MENU',
-          STUDIO_PALETTE_5[4].hex,
-          false
-        );
-        return;
-      }
-    }
-
     const modHits = this.raycaster.intersectObjects(this.builder.moduleGrabMeshes, false);
     if (modHits.length > 0) {
       const mid = String(modHits[0]!.object.userData.moduleGrabId ?? '');
@@ -1874,18 +2076,22 @@ export class ModularXRStage {
       }
     }
 
-    const rackBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
-    if (rackBodyHits.length > 0) {
-      const rid = String(rackBodyHits[0]!.object.userData.rackBodyId ?? '');
-      if (rid) {
-        const rack = this.currentScene?.racks?.find((r) => r.id === rid);
-        this.focusedRackId = rid;
-        this.syncTargetRackUI();
+    const rackHit = this.findRackHit();
+    if (rackHit) {
+      const { rackFocusId, rackGrabId } = rackHit.object.userData;
+      const rack = this.currentScene?.racks?.find((r) => r.id === (rackFocusId ?? rackGrabId));
+      if (rack) {
+        if (!isXrRay) {
+          this.focusedRackId = rack.id;
+          this.syncTargetRackUI();
+        }
+        const action = isXrRay ? 'TRIGGER: FOCUS' : 'CLICK: FOCUS';
+        const move = isXrRay ? ' · GRIP: MOVE' : ' · DRAG: MOVE';
         this.focusHud.showOnTarget(
-          rackBodyHits[0]!.object,
+          rackHit.object,
           this.camera,
-          `RACK ${(rack?.title ?? rid).toUpperCase()}`,
-          'CLICK SELECT · M: MENU',
+          `RACK ${rack.title.toUpperCase()}`,
+          rackGrabId ? action + move : action,
           STUDIO_PALETTE_5[4].hex,
           false
         );
@@ -1896,7 +2102,7 @@ export class ModularXRStage {
     this.focusHud.hide();
   }
 
-  private triggerPrimaryHit(enablePointerDrag: boolean, ev?: PointerEvent): boolean {
+  private triggerPrimaryHit(enablePointerDrag: boolean, ev?: PointerEvent, xrControllerIndex?: number): boolean {
     if (!this.currentScene) return false;
 
     // 1. Virtual 3D Billboard Keyboard
@@ -2107,16 +2313,16 @@ export class ModularXRStage {
         return true;
       }
 
-      const rHits = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
-      if (rHits.length > 0) {
-        const rid = String(rHits[0]!.object.userData.rackGrabId ?? '');
+      const rackHit = this.findRackHit(true);
+      if (rackHit) {
+        const rid = String(rackHit.object.userData.rackGrabId ?? '');
         const rEntry = this.builder.movableRacks.get(rid);
         if (rEntry) {
           this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
           this.dragMode = 'move_rack';
           this.movingRackId = rid;
           this.selectRackById(rid);
-          this.beginDesktopMovePlane(rEntry.group.position, rHits[0]!.point);
+          this.beginDesktopMovePlane(rEntry.group.position, rackHit.point);
           this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
           return true;
         }
@@ -2143,16 +2349,16 @@ export class ModularXRStage {
 
     // Rack ear handles always support direct dragging
     if (enablePointerDrag) {
-      const rHitsDirect = this.raycaster.intersectObjects(this.builder.rackGrabMeshes, false);
-      if (rHitsDirect.length > 0) {
-        const rid = String(rHitsDirect[0]!.object.userData.rackGrabId ?? '');
+      const rackHit = this.findRackHit(true);
+      if (rackHit) {
+        const rid = String(rackHit.object.userData.rackGrabId ?? '');
         const rEntry = this.builder.movableRacks.get(rid);
         if (rEntry) {
           this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
           this.dragMode = 'move_rack';
           this.movingRackId = rid;
           this.selectRackById(rid);
-          this.beginDesktopMovePlane(rEntry.group.position, rHitsDirect[0]!.point);
+          this.beginDesktopMovePlane(rEntry.group.position, rackHit.point);
           this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
           return true;
         }
@@ -2196,6 +2402,7 @@ export class ModularXRStage {
       const hitKey = String(ctrlHits[0]!.object.userData.controlKey ?? '');
       const ctrl = this.builder.controlsByKey.get(hitKey);
       if (ctrl) {
+        if (!enablePointerDrag && !this.paintMode && ctrl.xr) return true;
         this.selectModuleById(ctrl.nodeId);
         if (this.paintMode) {
           this.history.recordMutation(this.currentScene, `PAINT ${ctrl.nodeId}.${ctrl.paramId}`, () => {
@@ -2221,6 +2428,14 @@ export class ModularXRStage {
           ctrl.updateVisual(nextNorm);
           this.notifyHistory();
           this.callbacks.onParamChange?.(ctrl.nodeId, ctrl.paramId, nextNorm);
+          if (ctrl.paramId === 'bipolar_mode') {
+            for (const control of this.builder.controls) {
+              if (control.nodeId !== ctrl.nodeId || control.kind !== 'fader') continue;
+              control.updateVisual(control.value);
+              // The DSP interprets each row value using the mode when that value is set.
+              this.callbacks.onParamChange?.(control.nodeId, control.paramId, control.value);
+            }
+          }
           const valStr = this.formatControlReadout(ctrl, nextNorm);
           this.callbacks.onStatusReadout?.(`${ctrl.nodeId}.${ctrl.paramId}: ${valStr}`);
           return true;
@@ -2248,7 +2463,8 @@ export class ModularXRStage {
           mode: 'new_cable',
           anchorJack: jack,
           clickToClickLatched: !enablePointerDrag,
-          colorHex: this.activeSwatchHex
+          colorHex: this.activeSwatchHex,
+          ...(xrControllerIndex !== undefined ? { xrControllerIndex } : {})
         };
         if (enablePointerDrag) {
           this.dragMode = 'cable';
@@ -2304,13 +2520,11 @@ export class ModularXRStage {
       }
     }
 
-    // 11. Clicking anywhere on a rack body/rail focuses & selects that rack
-    const rBodyHits = this.raycaster.intersectObjects(this.builder.rackBodyMeshes, false);
-    if (rBodyHits.length > 0) {
-      const rid = String(rBodyHits[0]!.object.userData.rackBodyId ?? '');
-      const rack = this.currentScene.racks?.find((r) => r.id === rid);
+    const rackHit = this.findRackHit();
+    if (rackHit) {
+      const { rackFocusId, rackGrabId } = rackHit.object.userData;
+      const rack = this.currentScene.racks?.find((r) => r.id === (rackFocusId ?? rackGrabId));
       if (rack) {
-        this.focusedRackId = rack.id;
         this.selectRackById(rack.id);
         this.callbacks.onStatusReadout?.(`SELECTED RACK ${rack.title} (CLICK PALETTE TO ADD · M: MENU)`);
         return true;
@@ -2847,8 +3061,8 @@ export class ModularXRStage {
       const rightIdx = this.getHandedControllerIndex('right');
       const leftCtrl = this.xrControllers[leftIdx]!;
       const rightCtrl = this.xrControllers[rightIdx]!;
-      const leftSrc = this.xrGripInputSources[leftIdx];
-      const rightSrc = this.xrGripInputSources[rightIdx];
+      const leftSrc = this.xrGripInputSources[leftIdx]?.handedness === 'left' ? this.xrGripInputSources[leftIdx] : null;
+      const rightSrc = this.xrGripInputSources[rightIdx]?.handedness === 'right' ? this.xrGripInputSources[rightIdx] : null;
 
       if (this.palette3D.isOpen) {
         leftCtrl.getWorldPosition(this.tmpVecA);
@@ -2872,37 +3086,16 @@ export class ModularXRStage {
       // XR Face Buttons per user rule A4:
       // Right A = Undo, Right B = Redo (or Trigger+B = Reset aimed/held knob to 0/default),
       // Left X = Context Menu (or Delete held cable!), Left Y = Cable Visibility (or Trigger+Y = Reset knob)
-      const rightTriggerHeld = Boolean(rightSrc?.gamepad?.buttons[0]?.pressed);
       const aPressed = Boolean(rightSrc?.gamepad?.buttons[4]?.pressed);
       const bPressed = Boolean(rightSrc?.gamepad?.buttons[5]?.pressed);
       const xPressed = Boolean(leftSrc?.gamepad?.buttons[4]?.pressed);
       const yPressed = Boolean(leftSrc?.gamepad?.buttons[5]?.pressed);
 
-      const tryXrResetAimedControl = (src: XRInputSource | null): boolean => {
-        let targetCtrl = this.activeControl;
-        if (!targetCtrl) {
-          this.aimRayFromController(rightCtrl);
-          const cHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
-          if (cHits.length > 0) {
-            const key = String(cHits[0]!.object.userData.controlKey ?? '');
-            targetCtrl = this.builder.controlsByKey.get(key) ?? null;
-          }
-        }
-        if (targetCtrl && (targetCtrl.kind === 'dial' || targetCtrl.kind === 'fader')) {
-          this.resetControlToDefault(targetCtrl);
-          const actuator = (src?.gamepad as (Gamepad & { hapticActuators?: Array<{ pulse?: (v: number, d: number) => void }> }) | undefined)
-            ?.hapticActuators?.[0];
-          actuator?.pulse?.(0.55, 28);
-          return true;
-        }
-        return false;
-      };
-
       if (aPressed && !this.xrBtnLatched.a) this.undo();
       this.xrBtnLatched.a = aPressed;
 
       if (bPressed && !this.xrBtnLatched.b) {
-        if (!(rightTriggerHeld && tryXrResetAimedControl(rightSrc ?? null))) {
+        if (!this.resetHeldXrControl(rightIdx, rightSrc)) {
           this.redo();
         }
       }
@@ -2919,7 +3112,7 @@ export class ModularXRStage {
       this.xrBtnLatched.x = xPressed;
 
       if (yPressed && !this.xrBtnLatched.y) {
-        if (!(rightTriggerHeld && tryXrResetAimedControl(leftSrc ?? null))) {
+        if (!this.resetHeldXrControl(leftIdx, leftSrc)) {
           this.cycleCableVisibility();
         }
       }
@@ -2928,6 +3121,7 @@ export class ModularXRStage {
       // Right Controller Thumbstick: Click toggles Paint Mode, Left/Right cycles 5-color swatch
       const rightStickClick = Boolean(rightSrc?.gamepad?.buttons[3]?.pressed);
       if (rightStickClick && !this.xrBtnLatched.rightStickBtn) {
+        this.clearXrControls();
         this.paintMode = !this.paintMode;
         const swatch = STUDIO_PALETTE_5.find((s) => s.hex === this.activeSwatchHex);
         this.callbacks.onStatusReadout?.(
@@ -2952,7 +3146,8 @@ export class ModularXRStage {
         rightCtrl.getWorldPosition(this.tmpVecA);
         this.locomotion.updateWorldGrab(this.tmpVecA);
       } else if (this.activeCableOp) {
-        this.aimRayFromController(rightCtrl);
+        const index = this.activeCableOp.xrControllerIndex ?? rightIdx;
+        this.aimRayFromController(this.xrControllers[index]!);
         this.updateCableGhostFromRay();
         this.updateHoverFocus(true);
       } else if (this.xrMovingModuleId && this.currentScene) {
@@ -2979,9 +3174,30 @@ export class ModularXRStage {
           this.syncTargetRackUI();
           this.updateGrabFocusHud();
         }
-      } else {
-        this.aimRayFromController(rightCtrl);
-        this.updateHoverFocus(true);
+      }
+
+      const otherControl = this.updateXrControl(1 - rightIdx);
+      const rightControl = this.updateXrControl(rightIdx);
+      if (!this.xrLocomotionGrab && !this.activeCableOp && !this.xrMovingModuleId && !this.xrMovingRackId) {
+        const focusedControl = this.xrGestures[rightIdx]?.control ??
+          this.xrGestures[1 - rightIdx]?.control ?? rightControl ?? otherControl;
+        if (focusedControl) {
+          this.focusHud.showOnTarget(
+            focusedControl.hitMesh,
+            this.camera,
+            `${focusedControl.nodeId.toUpperCase()} · ${focusedControl.label}`,
+            this.formatControlReadout(focusedControl, focusedControl.value),
+            focusedControl.color,
+            false
+          );
+        } else if (rightCtrl.visible) {
+          this.updateHoverFocus(true);
+        } else if (leftCtrl.visible) {
+          this.aimRayFromController(leftCtrl);
+          this.updateHoverFocus(true);
+        } else {
+          this.focusHud.hide();
+        }
       }
     }
 
@@ -3020,13 +3236,13 @@ export class ModularXRStage {
     if (!presenting) {
       this.locomotion.applyRotationToCamera(this.camera);
       if (this.palette3D.isOpen) {
-        this.positionOverlayBillboard(this.palette3D.group, -0.28, -0.02, -0.72);
+        this.positionDesktopPalette();
       }
       if (this.contextMenu3D.isOpen) {
         this.positionOverlayBillboard(this.contextMenu3D.group, 0.0, 0.02, -0.62);
       }
       if (this.systemMenu3D.isOpen) {
-        this.positionOverlayBillboard(this.systemMenu3D.group, 0.0, 0.02, -0.64);
+        this.positionSystemMenu();
       }
       if (this.keyboard3D.isOpen) {
         this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
@@ -3047,6 +3263,10 @@ export class ModularXRStage {
       );
     }
 
+    const telemetry = this.callbacks.onReadTelemetry?.();
+    if (telemetry) {
+      this.pushTelemetry(telemetry.rmsL, telemetry.rmsR, telemetry.peakL, telemetry.peakR, telemetry.portVoltages);
+    }
     this.updateMotes?.(tSec);
     if (this.currentScene) {
       this.builder.updateTelemetry(
@@ -3061,12 +3281,19 @@ export class ModularXRStage {
       this.cables3D.updateTelemetry(tSec, this.latestPortVoltages, this.builder.jackMap);
     }
 
+    this.palettePreview?.update(this.renderer, this.scene.environment, this.activeSkinId, tSec);
     this.renderer.render(this.scene, this.camera);
   };
 
   dispose(): void {
     window.removeEventListener('resize', this.resize);
     this.renderer.setAnimationLoop(null);
+    this.clearXrControls();
+    for (const glow of this.xrControlGlows) {
+      glow.geometry.dispose();
+      glow.material.dispose();
+    }
+    this.palettePreview?.dispose();
     this.envTex?.dispose();
     this.renderer.dispose();
   }

@@ -21,7 +21,11 @@ import {
   createLedHaloMaterial,
   createPreviewSolidMaterial
 } from '../shaders/materials.js';
+import { createTextCanvas, createTextTexture, drawText, textFont } from '../ui/TextTexture3D.js';
 import {
+  DEFAULT_FADER_TRAVEL,
+  FADER_SLOT_CENTER_Y,
+  FADER_SLOT_END_CLEARANCE,
   HP_WIDTH_M,
   PANEL_GAP_M,
   ROW_HEIGHT_3U_M,
@@ -41,6 +45,13 @@ export interface InteractiveControl3D {
   defaultValue: number;
   color: string;
   hitMesh: THREE.Object3D;
+  xr?: {
+    frame: THREE.Object3D;
+    glowAnchor: THREE.Object3D;
+    hitMeshes: THREE.Mesh[];
+    glowSize: [number, number];
+    travel?: number;
+  };
   formatValue?: (norm: number) => string;
   updateVisual: (norm: number) => void;
   setColor: (hex: string) => void;
@@ -85,25 +96,27 @@ function createOperationalLabelMesh(
   darkInk: boolean,
   widthM = 0.068,
   heightM = 0.017,
-  previewFont = false
+  previewFont = false,
+  isTitle = false
 ): THREE.Mesh {
   let tex: THREE.CanvasTexture | null = null;
   if (typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 64;
+    const canvas = isTitle
+      ? createTextCanvas(256, 64, widthM / heightM)
+      : document.createElement('canvas');
+    // Keep the appearance of the existing engraved control labels.
+    if (!isTitle) {
+      canvas.width = 256;
+      canvas.height = 64;
+    }
     const ctx = canvas.getContext('2d')!;
-    ctx.clearRect(0, 0, 256, 64);
     ctx.fillStyle = darkInk ? '#12151B' : '#EEF2F7';
-    ctx.font = previewFont
-      ? '700 30px ui-monospace, SFMono-Regular, Menlo, monospace'
-      : '800 28px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = textFont(previewFont ? 700 : 800, isTitle ? 38 : previewFont ? 30 : 28);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(text, 128, 33);
-    tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 4;
+    if (isTitle) drawText(ctx, text, 128, 33, 246);
+    else ctx.fillText(text, 128, 33);
+    tex = createTextTexture(canvas);
   }
 
   const geom = new THREE.PlaneGeometry(widthM, heightM);
@@ -174,9 +187,9 @@ function buildSeamlessSlottedFaceplateGeometry(
   d: number,
   bevel: number,
   slotXs: readonly number[],
-  slotY = 0.026,
-  slotW = 0.0064,
-  slotH = 0.076
+  slotH: number,
+  slotY = FADER_SLOT_CENTER_Y,
+  slotW = 0.0064
 ): THREE.BufferGeometry {
   const pos: number[] = [];
   const norm: number[] = [];
@@ -388,6 +401,8 @@ export class ModuleBuilder3D {
   readonly jackHitMeshes: THREE.Object3D[] = [];
   readonly spatialInstruments: SpatialInstrument3D[] = [];
   readonly movableRacks = new Map<string, MovableRack3D>();
+  readonly rackModuleFaceMeshes: THREE.Object3D[] = [];
+  readonly rackFocusMeshes: THREE.Object3D[] = [];
   readonly rackGrabMeshes: THREE.Object3D[] = [];
   readonly rackBodyMeshes: THREE.Object3D[] = [];
   readonly movableModules = new Map<string, MovableModule3D>();
@@ -429,6 +444,32 @@ export class ModuleBuilder3D {
     this.mats = skinId === 'neon_preview' ? this.previewMats : this.pbrMats;
   }
 
+  disposeBuiltObjects(): void {
+    const sharedMaterials = new Set([...Object.values(this.pbrMats), ...Object.values(this.previewMats)]);
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    this.stageRoot.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      if (!this.kit.isSharedGeometry(object.geometry)) geometries.add(object.geometry);
+      for (const mat of Array.isArray(object.material) ? object.material : [object.material]) {
+        if (!sharedMaterials.has(mat)) materials.add(mat);
+      }
+    });
+    for (const geometry of geometries) geometry.dispose();
+    for (const material of materials) {
+      if (material instanceof THREE.MeshBasicMaterial && material.map instanceof THREE.CanvasTexture) {
+        material.map.dispose();
+      }
+      material.dispose();
+    }
+    this.clearStage();
+  }
+
+  dispose(): void {
+    this.disposeBuiltObjects();
+    for (const material of Object.values(this.previewMats)) material.dispose();
+  }
+
   private clearStage(): void {
     this.controls.length = 0;
     this.controlHitMeshes.length = 0;
@@ -443,6 +484,8 @@ export class ModuleBuilder3D {
     this.spatialInstruments.length = 0;
     this.movableRacks.clear();
     this.rackGrabMeshes.length = 0;
+    this.rackFocusMeshes.length = 0;
+    this.rackModuleFaceMeshes.length = 0;
     this.rackBodyMeshes.length = 0;
     this.movableModules.clear();
     this.moduleGrabMeshes.length = 0;
@@ -466,8 +509,6 @@ export class ModuleBuilder3D {
     const rails = this.kit.createMesh('01_case_7u_ribbed.glb', 'rails', this.mats.stainlessMachined);
     boat.scale.set(rackWidthM, 1.0, 1.0);
     rails.scale.set(rackWidthM, 1.0, 1.0);
-    boat.userData = { rackBodyId: rack.id };
-    rails.userData = { rackBodyId: rack.id };
     rackGroup.add(boat, rails);
 
     const hitMeshes: THREE.Object3D[] = [];
@@ -477,23 +518,24 @@ export class ModuleBuilder3D {
       if (side < 0) earGroup.rotation.z = Math.PI;
       const earPlate = this.kit.createMesh('14_rack_ear_handle.glb', 'ear_plate', this.mats.chassisDark);
       const handle = this.kit.createMesh('14_rack_ear_handle.glb', 'grab_handle', this.mats.stainlessMachined);
-      earPlate.userData = { rackGrabId: rack.id };
       handle.userData = { rackGrabId: rack.id };
       earGroup.add(earPlate, handle);
       rackGroup.add(earGroup);
-      hitMeshes.push(earPlate, handle);
+      hitMeshes.push(handle);
+      this.rackBodyMeshes.push(earPlate);
     }
 
-    const titleMesh = createOperationalLabelMesh(rack.title, false, 0.22, 0.02, this.activeSkinId === 'neon_preview');
+    const titleMesh = createOperationalLabelMesh(rack.title, false, 0.22, 0.02, this.activeSkinId === 'neon_preview', true);
     titleMesh.position.set(0, this.rowHeightM * 0.5 + 0.014, 0.008);
-    titleMesh.userData = { rackBodyId: rack.id };
+    titleMesh.userData = { rackFocusId: rack.id };
     rackGroup.add(titleMesh);
 
     this.stageRoot.add(rackGroup);
     const entry: MovableRack3D = { rackId: rack.id, group: rackGroup, hitMeshes };
     this.movableRacks.set(rack.id, entry);
     this.rackGrabMeshes.push(...hitMeshes);
-    this.rackBodyMeshes.push(boat, rails, titleMesh);
+    this.rackFocusMeshes.push(...hitMeshes, titleMesh);
+    this.rackBodyMeshes.push(boat, rails);
     return entry;
   }
 
@@ -621,15 +663,18 @@ export class ModuleBuilder3D {
     // Render a single seamless faceplate: pierced through-slots when faders exist, or solid chamfered plate otherwise
     if (layout.faderStrips.length > 0) {
       const slotXs = layout.faderStrips.map((f) => f.x);
-      const seamlessGeom = buildSeamlessSlottedFaceplateGeometry(panelW, this.rowHeightM, 0.008, 0.0018, slotXs);
+      const slotH = layout.faderStrips[0]!.travel + FADER_SLOT_END_CLEARANCE;
+      const seamlessGeom = buildSeamlessSlottedFaceplateGeometry(panelW, this.rowHeightM, 0.008, 0.0018, slotXs, slotH);
       const panelMesh = new THREE.Mesh(seamlessGeom, panelMat);
       panelMesh.name = 'seamless_slotted_panel';
+      this.rackModuleFaceMeshes.push(panelMesh);
       group.add(panelMesh);
     } else {
       for (const sStrip of layout.solidStrips) {
         const panelMesh = this.kit.createMesh('02_panel_solid_chamfer.glb', 'panel', panelMat);
         panelMesh.scale.set(sStrip.width, 1.0, 1.0);
         panelMesh.position.x = sStrip.x;
+        this.rackModuleFaceMeshes.push(panelMesh);
         group.add(panelMesh);
       }
     }
@@ -646,7 +691,7 @@ export class ModuleBuilder3D {
       group.add(screw);
     }
 
-    const titleMesh = createOperationalLabelMesh(mod.title ?? desc.title, darkInk, Math.min(0.14, panelW * 0.78), 0.015, this.activeSkinId === 'neon_preview');
+    const titleMesh = createOperationalLabelMesh(mod.title ?? desc.title, darkInk, Math.min(0.14, panelW * 0.78), 0.015, this.activeSkinId === 'neon_preview', true);
     titleMesh.position.set(0, this.rowHeightM * 0.5 - 0.013, 0.0052);
     group.add(titleMesh);
     this.addModuleGrabHeader(group, mod, panelW);
@@ -661,6 +706,8 @@ export class ModuleBuilder3D {
       const p = desc.params[fStrip.paramIndex]!;
       const val = mod.params[p.id] ?? p.defaultNorm;
       const colHex = mod.controlColors?.[p.id] ?? mod.accentColor;
+      const mixer = mod.typeId === 'MatrixMixer';
+      const isBipolar = mixer ? () => (mod.params.bipolar_mode ?? 1) >= 0.5 : undefined;
       const ctrl = this.mountFaderColumn(
         group,
         mod.id,
@@ -668,13 +715,14 @@ export class ModuleBuilder3D {
         p.id,
         fStrip.paramIndex,
         p.label,
-        panelMat,
         darkInk,
         fStrip.x,
-        fStrip.stripW,
+        fStrip.travel,
         val,
         colHex,
-        p.formatValue
+        p.defaultNorm,
+        isBipolar ? (n) => `${Math.round((isBipolar() ? (n - 0.5) * 2 : n) * 100)}%` : p.formatValue,
+        isBipolar
       );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -736,6 +784,16 @@ export class ModuleBuilder3D {
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
       this.controlsByKey.set(`${mod.id}.${p.id}`, ctrl);
+    }
+
+    if (mod.typeId === 'MatrixMixer') {
+      const labelX = layout.elements.find((element) => element.id === 'cross_tilt')!.x;
+      for (const [label, jackId] of [['IN', 'in_1'], ['OUT', 'out_a']] as const) {
+        const jackY = layout.elements.find((element) => element.id === jackId)!.y;
+        const rowLabel = createOperationalLabelMesh(label, darkInk, 0.036, 0.014, this.activeSkinId === 'neon_preview');
+        rowLabel.position.set(labelX, jackY, 0.0048);
+        group.add(rowLabel);
+      }
     }
 
     // Center VU ladder in dedicated gap between left/right dial columns on StereoDelayReverb
@@ -902,7 +960,7 @@ export class ModuleBuilder3D {
     this.movableModules.set(mod.id, { nodeId: mod.id, typeId: mod.typeId, root: group, hitMesh: cab });
     this.moduleGrabMeshes.push(cab, baffle);
 
-    const lbl = createOperationalLabelMesh(mod.title ?? mod.id.toUpperCase(), false, 0.12, 0.015, this.activeSkinId === 'neon_preview');
+    const lbl = createOperationalLabelMesh(mod.title ?? mod.id.toUpperCase(), false, 0.12, 0.015, this.activeSkinId === 'neon_preview', true);
     lbl.position.set(0, 0.152, 0.009);
     group.add(cab, baffle, rim, cone, tweeter, lbl);
 
@@ -1103,7 +1161,8 @@ export class ModuleBuilder3D {
     const shaft = this.kit.createMesh(kitName, 'pot_shaft', this.mats.darkShaft);
     const spinGroup = new THREE.Group();
     const ptrMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
-    let hitMesh: THREE.Object3D;
+    let hitMesh: THREE.Mesh;
+    let xrHitMeshes: THREE.Mesh[];
     let skirtColorMat: THREE.ShaderMaterial | null = null;
     let ao: THREE.Mesh;
 
@@ -1134,6 +1193,7 @@ export class ModuleBuilder3D {
       cap.userData = { controlKey: `${nodeId}.${paramId}` };
       spinGroup.add(body, cap, ptr);
       hitMesh = body;
+      xrHitMeshes = [body, cap];
     } else if (isPastel) {
       const body = this.kit.createMesh(kitName, 'pastel_body', this.mats.knurledBody);
       const ptr = this.kit.createMesh(kitName, 'pastel_pointer', ptrMat);
@@ -1141,6 +1201,7 @@ export class ModuleBuilder3D {
       body.userData = { controlKey: `${nodeId}.${paramId}` };
       spinGroup.add(body, ptr);
       hitMesh = body;
+      xrHitMeshes = [body];
     } else {
       const body = this.kit.createMesh(kitName, primary ? 'dial_body' : 'knob_body', this.mats.knurledBody);
       const rim = this.kit.createMesh(kitName, 'chamfer_rim', this.mats.stainlessMachined);
@@ -1158,6 +1219,7 @@ export class ModuleBuilder3D {
       rim.userData = { controlKey: `${nodeId}.${paramId}` };
       spinGroup.add(body, rim, cap, ptr);
       hitMesh = cap;
+      xrHitMeshes = [body, rim, cap];
     }
 
     const arcMat = new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide, toneMapped: !isPreview });
@@ -1207,6 +1269,12 @@ export class ModuleBuilder3D {
       defaultValue: bipolar ? 0.5 : defaultNorm,
       color: currentColor,
       hitMesh,
+      xr: {
+        frame: root,
+        glowAnchor: root,
+        hitMeshes: xrHitMeshes,
+        glowSize: [2 * (rBase + 0.007), 2 * (rBase + 0.007)]
+      },
       ...(formatValue ? { formatValue } : {}),
       updateVisual,
       setColor: (hex: string) => {
@@ -1229,13 +1297,14 @@ export class ModuleBuilder3D {
     paramId: string,
     paramIndex: number,
     label: string,
-    _panelMat: THREE.Material,
     darkInk: boolean,
     x: number,
-    _stripW: number,
+    travel: number,
     initial: number,
     colorHex: string,
-    formatValue?: (norm: number) => string
+    defaultNorm: number,
+    formatValue?: (norm: number) => string,
+    isBipolar?: () => boolean
   ): InteractiveControl3D {
     const colGroup = new THREE.Group();
     colGroup.position.set(x, 0, 0);
@@ -1245,6 +1314,11 @@ export class ModuleBuilder3D {
     const cavity = this.kit.createMesh('03_panel_slotted_fader.glb', 'cavity_well', this.mats.recessedWell);
     const railMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
     const rails = this.kit.createMesh('03_panel_slotted_fader.glb', 'led_rails', railMat);
+    const slotScale = (travel + FADER_SLOT_END_CLEARANCE) / (DEFAULT_FADER_TRAVEL + FADER_SLOT_END_CLEARANCE);
+    for (const mesh of [cavity, rails]) {
+      mesh.scale.y = slotScale;
+      mesh.position.y = FADER_SLOT_CENTER_Y * (1 - slotScale);
+    }
 
     const carriage = this.kit.createMesh('06_fader_tbar_tang.glb', 'carriage', this.mats.recessedWell);
     const tang = this.kit.createMesh('06_fader_tbar_tang.glb', 'steel_tang', this.mats.stainlessMachined);
@@ -1252,19 +1326,51 @@ export class ModuleBuilder3D {
     const lineMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
     const line = this.kit.createMesh('06_fader_tbar_tang.glb', 'center_line', lineMat);
 
+    const longThrow = travel > DEFAULT_FADER_TRAVEL;
+    if (longThrow) {
+      const ticks: THREE.Shape[] = [];
+      for (let i = 0; i <= 10; i++) {
+        const y = FADER_SLOT_CENTER_Y + (i / 10 - 0.5) * travel;
+        const left = i % 5 === 0 ? -0.028 : -0.023;
+        const right = -0.019;
+        const halfStroke = 0.00055;
+        const tick = new THREE.Shape();
+        tick.moveTo(left, y - halfStroke);
+        tick.lineTo(right, y - halfStroke);
+        tick.lineTo(right, y + halfStroke);
+        tick.lineTo(left, y + halfStroke);
+        tick.closePath();
+        ticks.push(tick);
+      }
+      const scale = new THREE.Mesh(
+        new THREE.ShapeGeometry(ticks),
+        new THREE.MeshBasicMaterial({ color: darkInk ? '#12151B' : '#EEF2F7', toneMapped: false })
+      );
+      scale.name = 'fader_scale';
+      scale.position.z = 0.0048;
+      colGroup.add(scale);
+    }
+    const capWidthScale = longThrow ? 0.032 / 0.019 : 1;
+    tbar.scale.set(capWidthScale, longThrow ? 0.018 / 0.0135 : 1, 1);
+    line.scale.x = capWidthScale;
     const slider = new THREE.Group();
     slider.add(carriage, tang, tbar, line);
     tbar.userData = { controlKey: `${nodeId}.${paramId}` };
 
     const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011, isPreview);
-    lbl.position.set(0, -0.022, 0.0048);
+    lbl.position.set(0, longThrow ? -0.044 : -0.022, 0.0048);
+    const zeroMark = isBipolar ? createOperationalLabelMesh('0', darkInk, 0.008, 0.009, isPreview) : null;
+    if (zeroMark) {
+      zeroMark.position.set(0.023, FADER_SLOT_CENTER_Y, 0.0048);
+      colGroup.add(zeroMark);
+    }
 
     colGroup.add(cavity, rails, slider, lbl);
     parent.add(colGroup);
 
-    // Slot in 03_panel_slotted_fader.glb is centered at y = +0.026 with height 0.076m
     const updateVisual = (norm: number) => {
-      slider.position.y = 0.026 + (norm - 0.5) * 0.058;
+      slider.position.y = FADER_SLOT_CENTER_Y + (norm - 0.5) * travel;
+      if (zeroMark) zeroMark.position.y = FADER_SLOT_CENTER_Y - (isBipolar?.() ? 0 : travel / 2);
     };
     updateVisual(initial);
 
@@ -1277,9 +1383,11 @@ export class ModuleBuilder3D {
       kind: 'fader',
       steps: 0,
       value: initial,
-      defaultValue: initial,
+      get bipolar() { return isBipolar?.() ?? false; },
+      get defaultValue() { return isBipolar ? (isBipolar() ? 0.5 : 0) : defaultNorm; },
       color: colorHex,
       hitMesh: tbar,
+      xr: { frame: colGroup, glowAnchor: slider, hitMeshes: [tbar], glowSize: [longThrow ? 0.046 : 0.032, longThrow ? 0.030 : 0.025], travel },
       ...(formatValue ? { formatValue } : {}),
       updateVisual,
       setColor: (hex: string) => {
@@ -1396,7 +1504,7 @@ export class ModuleBuilder3D {
       const ferroMat = createFerrofluidMaterial(STUDIO_PALETTE_5[0].hex, STUDIO_PALETTE_5[1].hex);
       const core = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'ferro_core', ferroMat);
       core.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
-      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02);
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02, this.activeSkinId === 'neon_preview', true);
       lbl.position.set(0, 0.14, 0);
       root.add(outer, mid, inner, core, lbl);
       addJacks(-0.14);
@@ -1437,7 +1545,7 @@ export class ModuleBuilder3D {
       });
       const strip = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'ribbon_strip', stripMat);
       strip.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
-      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02);
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02, this.activeSkinId === 'neon_preview', true);
       lbl.position.set(0, 0.068, 0);
       root.add(arch, anchors, strip, lbl);
       addJacks(-0.048);
@@ -1470,7 +1578,7 @@ export class ModuleBuilder3D {
       ring.rotation.x = -Math.PI * 0.35;
       head.rotation.x = -Math.PI * 0.35;
       head.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
-      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.12, 0.02);
+      const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.12, 0.02, this.activeSkinId === 'neon_preview', true);
       lbl.position.set(0, 0.088, 0);
       root.add(ring, head, lbl);
       addJacks(-0.08);

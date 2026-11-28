@@ -1,5 +1,5 @@
 import type { MxrScene, MxrSnapshot } from './index.js';
-import { STUDIO_PALETTE_5 } from './palette.js';
+import { STUDIO_PALETTE_5, XR_ERGONOMICS_SPEC } from './palette.js';
 
 function makeWave1Snapshot(name: string, overrides: Record<string, number>): MxrSnapshot {
   return {
@@ -119,6 +119,8 @@ export function createDefaultWave1Scene(): MxrScene {
   };
 }
 
+const xrHpM = XR_ERGONOMICS_SPEC.xrHpWidthMm / 1000;
+
 export function createDefaultStudioStageScene(): MxrScene {
   const defaultGrooveCells: number[][] = [
     [2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 1, 0], // Row 0: Kick (4-on-floor + ghost)
@@ -149,7 +151,7 @@ export function createDefaultStudioStageScene(): MxrScene {
       {
         id: 'rack_synth',
         title: 'VOICE & FX 7U',
-        hpWidth: 120,
+        hpWidth: 154,
         position: [0.0, 1.44, -0.44],
         rotation: [-0.10, 0.0, 0.0]
       }
@@ -215,8 +217,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'matte_black',
         accentColor: STUDIO_PALETTE_5[4].hex,
         rackId: 'rack_synth',
-        slotX: -0.4806,
-        position: [-0.4806, 1.44, -0.44],
+        slotX: -68 * xrHpM,
+        position: [-68 * xrHpM, 1.44, -0.44],
         params: { scale: 0.2, root: 0.4545, octave: 0.5, bypass: 0.0 }
       },
       {
@@ -225,8 +227,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'satin_silver',
         accentColor: STUDIO_PALETTE_5[0].hex,
         rackId: 'rack_synth',
-        slotX: -0.3382,
-        position: [-0.3382, 1.44, -0.44],
+        slotX: -52 * xrHpM,
+        position: [-52 * xrHpM, 1.44, -0.44],
         params: { coarse: 0.5, fine: 0.5, morph: 0.58, fm_depth: 0.18, fm_mode: 1.0, sub_oct: 0.5 }
       },
       {
@@ -235,8 +237,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'matte_black',
         accentColor: STUDIO_PALETTE_5[1].hex,
         rackId: 'rack_synth',
-        slotX: -0.178,
-        position: [-0.178, 1.44, -0.44],
+        slotX: -34 * xrHpM,
+        position: [-34 * xrHpM, 1.44, -0.44],
         params: { cutoff: 0.52, res: 0.42, drive: 0.28, env_amt: 0.84, mode: 0.0 }
       },
       {
@@ -245,8 +247,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'satin_silver',
         accentColor: STUDIO_PALETTE_5[3].hex,
         rackId: 'rack_synth',
-        slotX: -0.0534,
-        position: [-0.0534, 1.44, -0.44],
+        slotX: -12 * xrHpM,
+        position: [-12 * xrHpM, 1.44, -0.44],
         params: { attack: 0.08, decay: 0.42, sustain: 0.28, release: 0.36, loop_mode: 0.0 }
       },
       {
@@ -255,8 +257,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'matte_black',
         accentColor: STUDIO_PALETTE_5[4].hex,
         rackId: 'rack_synth',
-        slotX: 0.089,
-        position: [0.089, 1.44, -0.44],
+        slotX: 21 * xrHpM,
+        position: [21 * xrHpM, 1.44, -0.44],
         params: { bipolar_mode: 1.0, row1_mix: 0.94, row2_mix: 0.84, row3_mix: 0.78, row4_mix: 0.88, cross_tilt: 0.9 }
       },
       {
@@ -265,8 +267,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'satin_silver',
         accentColor: STUDIO_PALETTE_5[0].hex,
         rackId: 'rack_synth',
-        slotX: 0.2492,
-        position: [0.2492, 1.44, -0.44],
+        slotX: 48 * xrHpM,
+        position: [48 * xrHpM, 1.44, -0.44],
         params: { gain_a: 0.85, gain_b: 0.52, curve: 0.65, ring_mode: 0.0, mute: 0.0 }
       },
       {
@@ -275,8 +277,8 @@ export function createDefaultStudioStageScene(): MxrScene {
         panelFinish: 'matte_black',
         accentColor: STUDIO_PALETTE_5[2].hex,
         rackId: 'rack_synth',
-        slotX: 0.4094,
-        position: [0.4094, 1.44, -0.44],
+        slotX: 66 * xrHpM,
+        position: [66 * xrHpM, 1.44, -0.44],
         params: { delay_time: 0.32, feedback: 0.38, reverb_size: 0.52, mix: 0.28, ping_pong: 1.0, freeze: 0.0 }
       },
 

@@ -178,6 +178,7 @@ export function applySkinToKitMaterials(mats: SharedKitMaterials, skin: StageSki
 
 export class KitAssetLoader {
   private readonly loader = new GLTFLoader();
+  private readonly sharedGeometries = new WeakSet<THREE.BufferGeometry>();
   private readonly cache = new Map<KitFileName, Map<string, THREE.BufferGeometry>>();
 
   async preloadAll(baseUrl = '/assets/kit'): Promise<void> {
@@ -190,6 +191,7 @@ export class KitAssetLoader {
         gltf.scene.traverse((obj) => {
           if (obj instanceof THREE.Mesh && obj.geometry instanceof THREE.BufferGeometry) {
             parts.set(obj.name, obj.geometry);
+            this.sharedGeometries.add(obj.geometry);
           }
         });
         this.cache.set(fileName, parts);
@@ -203,6 +205,10 @@ export class KitAssetLoader {
       throw new Error(`Missing CAD .glb part "${partName}" in "${fileName}"`);
     }
     return geom;
+  }
+
+  isSharedGeometry(geometry: THREE.BufferGeometry): boolean {
+    return this.sharedGeometries.has(geometry);
   }
 
   createMesh(

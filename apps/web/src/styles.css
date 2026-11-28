@@ -70,6 +70,12 @@ body {
   flex-wrap: nowrap;
 }
 
+@media (max-width: 768px), (pointer: coarse) {
+  html:not(.immersive-vr-supported) .xr-entry {
+    display: none;
+  }
+}
+
 .hud-bottom {
   left: 10px;
   right: 10px;

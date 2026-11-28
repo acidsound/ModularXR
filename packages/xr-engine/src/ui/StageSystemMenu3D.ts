@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 import { getStageSkin, type StageSkinId } from '@modularxr/scene-schema';
 import type { CableVisibilityMode } from '../cables/CableSystem3D.js';
 
@@ -112,9 +113,7 @@ function buildMainItems(
 
 function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 480;
-  canvas.height = 68;
+  const canvas = createTextCanvas(480, 68, 0.34 / 0.034);
   const ctx = canvas.getContext('2d')!;
 
   ctx.fillStyle = spec.reserved
@@ -131,20 +130,19 @@ function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTextu
   ctx.fillRect(16, 16, 6, 36);
 
   ctx.fillStyle = spec.reserved ? '#94A3B8' : '#F8FAFC';
-  ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = textFont(800, 22);
   ctx.textBaseline = 'middle';
-  ctx.fillText(spec.label.slice(0, 22), 34, 35);
+  drawText(ctx, spec.label, 34, 35, spec.badge ? 282 : 422);
 
   if (spec.badge) {
     ctx.fillStyle = spec.reserved ? '#64748B' : spec.accent;
-    ctx.font = '700 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = textFont(700, 15);
     ctx.textAlign = 'right';
-    ctx.fillText(spec.badge, 456, 35);
+    drawText(ctx, spec.badge, 456, 35, 128);
     ctx.textAlign = 'left';
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = createTextTexture(canvas);
   return tex;
 }
 
@@ -184,11 +182,8 @@ export class StageSystemMenu3D {
     this.group.add(backPlate);
 
     if (typeof document !== 'undefined') {
-      this.headerCanvas = document.createElement('canvas');
-      this.headerCanvas.width = 480;
-      this.headerCanvas.height = 64;
-      this.headerTex = new THREE.CanvasTexture(this.headerCanvas);
-      this.headerTex.colorSpace = THREE.SRGBColorSpace;
+      this.headerCanvas = createTextCanvas(480, 64, 0.34 / 0.042);
+      this.headerTex = createTextTexture(this.headerCanvas);
     } else {
       this.headerCanvas = null;
       this.headerTex = null;
@@ -271,8 +266,9 @@ export class StageSystemMenu3D {
   setHoveredByObject(obj: THREE.Object3D | null): void {
     const idx = obj ? (obj.userData.sysMenuIndex as number | undefined) ?? -1 : -1;
     if (idx === this.hoveredIdx) return;
+    const previous = this.hoveredIdx;
     this.hoveredIdx = idx;
-    this.refreshButtons();
+    this.refreshButtons(previous);
   }
 
   setAudioPlaying(playing: boolean): void {
@@ -330,11 +326,12 @@ export class StageSystemMenu3D {
       const ctx = this.headerCanvas.getContext('2d')!;
       ctx.clearRect(0, 0, 480, 64);
       ctx.fillStyle = '#38E8DF';
-      ctx.font = '800 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText('STAGE SYSTEM MENU', 10, 22);
+      ctx.font = textFont(800, 18);
+      drawText(ctx, 'STAGE SYSTEM MENU', 10, 22);
       ctx.fillStyle = '#F8FAFC';
-      ctx.font = '800 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(
+      ctx.font = textFont(800, 22);
+      drawText(
+        ctx,
         this.view === 'main'
           ? 'SCENE · XR · TOOLS'
           : this.view === 'camera'
@@ -349,8 +346,9 @@ export class StageSystemMenu3D {
     this.refreshButtons();
   }
 
-  private refreshButtons(): void {
+  private refreshButtons(previousHover?: number): void {
     for (let i = 0; i < this.buttonMeshes.length; i++) {
+      if (previousHover !== undefined && i !== this.hoveredIdx && i !== previousHover) continue;
       const mesh = this.buttonMeshes[i]!;
       const spec = this.activeSpecs[i];
       if (!spec) {

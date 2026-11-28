@@ -184,7 +184,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
     typeId: 'EnvelopeADSR',
     title: 'ADSR ENV',
     description: 'Exponential envelope generator with trigger, cycling LFO mode, and end-of-cycle pulse.',
-    hp: 12,
+    hp: 28,
     category: 'core',
     isSpatial: false,
     panelFinish: 'satin_silver',
@@ -195,10 +195,10 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'eoc_out', label: 'EOC', direction: 'output', signalHint: 'gate_trigger' }
     ],
     params: [
-      { id: 'attack', label: 'ATTACK', kind: 'dial', defaultNorm: 0.18, formatValue: (n) => `${(2 * Math.pow(1000, n)).toFixed(0)} MS` },
-      { id: 'decay', label: 'DECAY', kind: 'dial', defaultNorm: 0.48, formatValue: (n) => `${(10 * Math.pow(300, n)).toFixed(0)} MS` },
-      { id: 'sustain', label: 'SUSTAIN', kind: 'dial', defaultNorm: 0.42, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'release', label: 'RELEASE', kind: 'dial', defaultNorm: 0.45, formatValue: (n) => `${(10 * Math.pow(400, n)).toFixed(0)} MS` },
+      { id: 'attack', label: 'ATTACK', kind: 'fader', defaultNorm: 0.18, formatValue: (n) => `${(2 * Math.pow(1000, n)).toFixed(0)} MS` },
+      { id: 'decay', label: 'DECAY', kind: 'fader', defaultNorm: 0.48, formatValue: (n) => `${(10 * Math.pow(300, n)).toFixed(0)} MS` },
+      { id: 'sustain', label: 'SUSTAIN', kind: 'fader', defaultNorm: 0.42, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'release', label: 'RELEASE', kind: 'fader', defaultNorm: 0.45, formatValue: (n) => `${(10 * Math.pow(400, n)).toFixed(0)} MS` },
       { id: 'loop_mode', label: 'CYCLE', kind: 'led_button', defaultNorm: 0.0, steps: 3, stateLabels: ['ADSR', 'AD TRIG', 'CYCLE'] }
     ]
   },
@@ -276,7 +276,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
     typeId: 'MatrixMixer',
     title: 'MATRIX MIXER',
     description: '4x4 DC-coupled audio & CV summing matrix with cross-bus tilt and soft saturation.',
-    hp: 20,
+    hp: 38,
     category: 'core',
     isSpatial: false,
     panelFinish: 'matte_black',
@@ -291,10 +291,10 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'out_d', label: 'OUT D', direction: 'output', signalHint: 'bipolar_cv' }
     ],
     params: [
-      { id: 'row1_mix', label: 'ROW A', kind: 'dial', defaultNorm: 0.78, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row2_mix', label: 'ROW B', kind: 'dial', defaultNorm: 0.65, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row3_mix', label: 'ROW C', kind: 'dial', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row4_mix', label: 'ROW D', kind: 'dial', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'row1_mix', label: 'ROW A', kind: 'fader', defaultNorm: 0.78, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'row2_mix', label: 'ROW B', kind: 'fader', defaultNorm: 0.65, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'row3_mix', label: 'ROW C', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'row4_mix', label: 'ROW D', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'cross_tilt', label: 'CROSS', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
       { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 1.0, steps: 2, stateLabels: ['UNI', 'BI'] }
     ]

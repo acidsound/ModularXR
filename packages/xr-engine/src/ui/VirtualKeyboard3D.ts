@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 
 export interface VirtualKeyHit {
   key: string;
@@ -19,11 +20,9 @@ const ACTION_KEYS: readonly { key: string; label: string; width: number; accent:
   { key: 'OK', label: 'OK', width: 0.088, accent: '#2ED573' }
 ];
 
-function createKeyButtonTexture(label: string, accentHex: string, hovered: boolean): THREE.CanvasTexture | null {
+function createKeyButtonTexture(label: string, accentHex: string, hovered: boolean, aspect: number): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = 160;
-  canvas.height = 96;
+  const canvas = createTextCanvas(160, 96, aspect);
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = hovered ? '#263042' : '#151B26';
   ctx.strokeStyle = hovered ? '#38E8DF' : accentHex;
@@ -34,13 +33,12 @@ function createKeyButtonTexture(label: string, accentHex: string, hovered: boole
   ctx.stroke();
 
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = label.length > 2 ? '800 26px ui-monospace, SFMono-Regular, Menlo, monospace' : '800 38px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = label.length > 2 ? textFont(800, 26) : textFont(800, 38);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 80, 50);
+  drawText(ctx, label, 80, 50, 136);
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = createTextTexture(canvas);
   return tex;
 }
 
@@ -55,7 +53,7 @@ export class VirtualKeyboard3D {
 
   private readonly displayCanvas: HTMLCanvasElement | null;
   private readonly displayTex: THREE.CanvasTexture | null;
-  private readonly keyMeta = new Map<THREE.Mesh, { key: string; label: string; accent: string }>();
+  private readonly keyMeta = new Map<THREE.Mesh, { key: string; label: string; accent: string; aspect: number }>();
 
   constructor() {
     this.group.name = 'virtual_english_keyboard_3d';
@@ -78,11 +76,8 @@ export class VirtualKeyboard3D {
     this.group.add(backPlate);
 
     if (typeof document !== 'undefined') {
-      this.displayCanvas = document.createElement('canvas');
-      this.displayCanvas.width = 640;
-      this.displayCanvas.height = 96;
-      this.displayTex = new THREE.CanvasTexture(this.displayCanvas);
-      this.displayTex.colorSpace = THREE.SRGBColorSpace;
+      this.displayCanvas = createTextCanvas(640, 96, 0.52 / 0.064);
+      this.displayTex = createTextTexture(this.displayCanvas);
     } else {
       this.displayCanvas = null;
       this.displayTex = null;
@@ -131,7 +126,7 @@ export class VirtualKeyboard3D {
     accent: string
   ): void {
     const mat = new THREE.MeshBasicMaterial({
-      map: createKeyButtonTexture(label, accent, false),
+      map: createKeyButtonTexture(label, accent, false, w / h),
       transparent: true,
       depthTest: false,
       depthWrite: false
@@ -141,7 +136,7 @@ export class VirtualKeyboard3D {
     mesh.renderOrder = 47;
     mesh.userData = { vkKey: key };
     this.keyMeshes.push(mesh);
-    this.keyMeta.set(mesh, { key, label, accent });
+    this.keyMeta.set(mesh, { key, label, accent, aspect: w / h });
     this.group.add(mesh);
   }
 
@@ -180,13 +175,14 @@ export class VirtualKeyboard3D {
 
   setHoveredKey(key: string | null): void {
     if (key === this.hoveredKey) return;
+    const previous = this.hoveredKey;
     this.hoveredKey = key;
     for (const mesh of this.keyMeshes) {
       const meta = this.keyMeta.get(mesh);
-      if (!meta) continue;
+      if (!meta || (meta.key !== previous && meta.key !== key)) continue;
       const mat = mesh.material as THREE.MeshBasicMaterial;
       mat.map?.dispose();
-      mat.map = createKeyButtonTexture(meta.label, meta.accent, meta.key === key);
+      mat.map = createKeyButtonTexture(meta.label, meta.accent, meta.key === key, meta.aspect);
       mat.needsUpdate = true;
     }
   }
@@ -242,12 +238,12 @@ export class VirtualKeyboard3D {
     ctx.stroke();
 
     ctx.fillStyle = '#94A3B8';
-    ctx.font = '700 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(this.promptLabel.slice(0, 34), 20, 28);
+    ctx.font = textFont(700, 18);
+    drawText(ctx, this.promptLabel.slice(0, 34), 20, 28);
 
     ctx.fillStyle = '#F8FAFC';
-    ctx.font = '800 30px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(`${this.value}_`, 20, 66);
+    ctx.font = textFont(800, 30);
+    drawText(ctx, `${this.value}_`, 20, 66);
     this.displayTex.needsUpdate = true;
   }
 }

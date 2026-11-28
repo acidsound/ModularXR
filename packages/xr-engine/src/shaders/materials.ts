@@ -4,12 +4,14 @@ export const PREVIEW_SOLID_VS = /* glsl */ `
   varying vec3 vWorldPos;
   varying vec3 vNormalW;
   varying vec3 vLocalPos;
+  varying vec2 vUv;
 
   void main() {
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWorldPos = wp.xyz;
     vNormalW = normalize(mat3(modelMatrix) * normal);
     vLocalPos = position;
+    vUv = uv;
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
 `;
@@ -26,6 +28,7 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
   varying vec3 vWorldPos;
   varying vec3 vNormalW;
   varying vec3 vLocalPos;
+  varying vec2 vUv;
 
   vec3 sampleStudioIBL(vec3 R, float rough) {
     float horizon = smoothstep(-0.25, 0.25, R.y);
@@ -57,8 +60,8 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
 
   void main() {
     if (uContactAO > 0.5) {
-      float rad = length(vLocalPos.xy);
-      float ao = smoothstep(0.029, 0.015, rad) * 0.72;
+      float rad = length(vUv - vec2(0.5)) * 2.0;
+      float ao = smoothstep(0.96, 0.44, rad) * 0.68;
       gl_FragColor = vec4(vec3(0.01, 0.012, 0.016), ao);
       return;
     }

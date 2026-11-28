@@ -1125,7 +1125,7 @@ export class ModuleBuilder3D {
       });
       ao = this.kit.createMesh(kitName, 'neon_skirt', skirtColorMat);
       const aoShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(primary ? 0.062 : 0.048, primary ? 0.062 : 0.048),
+        new THREE.PlaneGeometry(primary ? 0.068 : 0.054, primary ? 0.068 : 0.054),
         createPreviewSolidMaterial({ baseColor: [0, 0, 0], metalness: 0, roughness: 1, contactAO: true })
       );
       aoShadow.position.z = 0.0004;

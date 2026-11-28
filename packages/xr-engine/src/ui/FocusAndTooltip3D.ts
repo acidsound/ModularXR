@@ -31,6 +31,9 @@ export class FocusAndValueHUD3D {
   private readonly badgeTex: THREE.CanvasTexture | null;
   private lastText = '';
   private lastRadius = -1;
+  private lastTarget: THREE.Object3D | null = null;
+  private cachedHalfW = 0.024;
+  private cachedHalfH = 0.024;
   private readonly tmpBox = new THREE.Box3();
   private readonly tmpSize = new THREE.Vector3();
   private readonly tmpCenter = new THREE.Vector3();
@@ -89,18 +92,22 @@ export class FocusAndValueHUD3D {
     isActiveDrag = false
   ): void {
     target.updateWorldMatrix(true, false);
-    this.tmpBox.setFromObject(target);
-    if (this.tmpBox.isEmpty()) {
-      target.getWorldPosition(this.tmpCenter);
-      this.tmpSize.set(0.036, 0.036, 0.02);
-    } else {
-      this.tmpBox.getCenter(this.tmpCenter);
-      this.tmpBox.getSize(this.tmpSize);
+    if (target !== this.lastTarget) {
+      this.lastTarget = target;
+      this.tmpBox.setFromObject(target);
+      if (this.tmpBox.isEmpty()) {
+        this.cachedHalfW = 0.021;
+        this.cachedHalfH = 0.021;
+      } else {
+        this.tmpBox.getSize(this.tmpSize);
+        this.cachedHalfW = Math.max(0.013, Math.min(0.24, this.tmpSize.x * 0.58));
+        this.cachedHalfH = Math.max(0.013, Math.min(0.16, this.tmpSize.y * 0.58));
+      }
     }
-
+    target.getWorldPosition(this.tmpCenter);
     target.getWorldQuaternion(this.tmpQuat);
-    const halfW = Math.max(0.013, Math.min(0.24, this.tmpSize.x * 0.58));
-    const halfH = Math.max(0.013, Math.min(0.16, this.tmpSize.y * 0.58));
+    const halfW = this.cachedHalfW;
+    const halfH = this.cachedHalfH;
     const keyRadius = Math.round((halfW + halfH) * 1000);
     if (keyRadius !== this.lastRadius) {
       this.lastRadius = keyRadius;

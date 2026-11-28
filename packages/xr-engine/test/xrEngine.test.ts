@@ -15,6 +15,7 @@ import {
 } from '@modularxr/scene-schema';
 import { KIT_FILES } from '../src/assets/KitAssetLoader.js';
 import { buildSweptTubeGeometry, evalCableCurveC2 } from '../src/cables/CableSystem3D.js';
+import { CONTAINED_CABLE_FS } from '../src/shaders/materials.js';
 import { UndoRedoManager } from '../src/history/UndoRedoManager.js';
 import { ZeroGLocomotion } from '../src/locomotion/ZeroGLocomotion.js';
 import {
@@ -414,6 +415,8 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     const serialSlot = findNextOpenSlotOnRack(serialScene, wideRack, serialNext)!;
     expect(serialSlot.seqLink).toEqual({ fromNode: 'seq_a', toNode: 'seq_serial', mode: 1 });
     expect(STAGE_SKINS.map((s) => s.id)).toEqual(['studio_metal', 'neon_preview', 'pastel_ceramic']);
-    expect(getStageSkin('neon_preview').cable.coreGlow).toBeGreaterThan(1.5);
+    expect(getStageSkin('neon_preview').cable.sheathOpacity).toBeCloseTo(0.58, 2);
+    expect(getStageSkin('neon_preview').cable.coreGlow).toBeCloseTo(0.88, 2);
+    expect(CONTAINED_CABLE_FS).toContain('uActivity');
   });
 });

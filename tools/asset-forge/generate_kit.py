@@ -723,7 +723,100 @@ def generate_all() -> List[str]:
             [(0.0004, radius * 1.08, 0.45), (0.0014, radius * 0.98, 0.65)],
             32,
         )
-        return [shaft, body, rim, cap, ptr, ao]
+
+        # NEON PREVIEW skin silhouette: tall knurled cylinder + flared colored base collar + bold radial pointer
+        neon_body = MeshData("neon_body")
+        nb_r = radius * 0.90
+        nb_h = height * 1.08
+        add_lathe_z(
+            neon_body,
+            [
+                (0.0042, 0.0, 0.65),
+                (0.0042, nb_r, 0.78),
+                (nb_h - 0.0022, nb_r * 0.94, 0.96),
+                (nb_h, nb_r * 0.84, 1.0),
+            ],
+            56,
+            36,
+            0.032,
+            (0.0052, nb_h - 0.0024),
+        )
+        neon_cap = MeshData("neon_cap")
+        add_lathe_z(
+            neon_cap,
+            [
+                (nb_h, nb_r * 0.84, 0.98),
+                (nb_h, 0.0, 1.0),
+            ],
+            36,
+        )
+        neon_ptr = MeshData("neon_pointer")
+        add_chamfered_box(
+            neon_ptr,
+            0.0034,
+            nb_r * 0.78,
+            0.0022,
+            0.00045,
+            0.0,
+            nb_r * 0.44,
+            nb_h + 0.0007,
+        )
+        neon_skirt = MeshData("neon_skirt")
+        add_lathe_z(
+            neon_skirt,
+            [
+                (0.0005, radius * 1.18, 0.75),
+                (0.0028, radius * 1.15, 0.92),
+                (0.0056, nb_r * 1.02, 1.0),
+                (0.0056, nb_r * 0.86, 0.92),
+            ],
+            40,
+        )
+
+        # PASTEL CERAMIC skin silhouette: smooth flute-free rounded pill dome + clean low collar + recessed dot/bar
+        pastel_body = MeshData("pastel_body")
+        pb_r = radius * 0.94
+        pb_h = height * 0.92
+        add_lathe_z(
+            pastel_body,
+            [
+                (0.0020, 0.0, 0.70),
+                (0.0020, pb_r, 0.84),
+                (pb_h - 0.0052, pb_r * 0.98, 0.95),
+                (pb_h - 0.0022, pb_r * 0.90, 0.99),
+                (pb_h - 0.0006, pb_r * 0.76, 1.0),
+                (pb_h, pb_r * 0.62, 1.0),
+                (pb_h, 0.0, 1.0),
+            ],
+            44,
+        )
+        pastel_ptr = MeshData("pastel_pointer")
+        add_chamfered_box(
+            pastel_ptr,
+            0.0032,
+            pb_r * 0.56,
+            0.0014,
+            0.0005,
+            0.0,
+            pb_r * 0.36,
+            pb_h + 0.0004,
+        )
+        pastel_skirt = MeshData("pastel_skirt")
+        add_lathe_z(
+            pastel_skirt,
+            [
+                (0.0004, radius * 1.09, 0.72),
+                (0.0026, radius * 1.02, 0.95),
+                (0.0026, pb_r * 0.90, 0.88),
+            ],
+            36,
+        )
+
+        return [
+            shaft, body, rim, cap, ptr, ao,
+            neon_body, neon_cap, neon_ptr, neon_skirt,
+            pastel_body, pastel_ptr, pastel_skirt,
+        ]
 
     p = os.path.join(OUT_DIR, "04_dial_scalloped_10flute.glb")
     write_glb(p, build_knob_kit(0.0225, 0.023, 10, 0.12))
@@ -854,8 +947,67 @@ def generate_all() -> List[str]:
         ],
         24,
     )
+    # NEON PREVIEW thick-cable plug (matched to 7.2mm cable radius)
+    neon_barrel = MeshData("neon_barrel")
+    add_lathe_z(
+        neon_barrel,
+        [
+            (-0.004, 0.0, 0.6),
+            (-0.004, 0.0036, 0.7),
+            (0.000, 0.0072, 0.85),
+            (0.018, 0.0076, 0.96),
+            (0.022, 0.0068, 1.0),
+            (0.022, 0.0, 0.95),
+        ],
+        28,
+        28,
+        0.04,
+        (0.002, 0.018),
+    )
+    neon_boot = MeshData("neon_boot")
+    add_lathe_z(
+        neon_boot,
+        [
+            (0.0215, 0.0, 0.82),
+            (0.0215, 0.0086, 0.90),
+            (0.0265, 0.0088, 0.98),
+            (0.0320, 0.0081, 1.0),
+            (0.0355, 0.0074, 0.96),
+            (0.0365, 0.0, 0.92),
+        ],
+        28,
+    )
+
+    # PASTEL CERAMIC smooth capsule plug (matched to 3.8mm cable radius)
+    pastel_barrel = MeshData("pastel_barrel")
+    add_lathe_z(
+        pastel_barrel,
+        [
+            (-0.004, 0.0, 0.65),
+            (-0.004, 0.0032, 0.75),
+            (0.000, 0.0060, 0.88),
+            (0.012, 0.0062, 0.98),
+            (0.015, 0.0054, 1.0),
+            (0.015, 0.0, 0.95),
+        ],
+        28,
+    )
+    pastel_boot = MeshData("pastel_boot")
+    add_lathe_z(
+        pastel_boot,
+        [
+            (0.0145, 0.0, 0.84),
+            (0.0145, 0.0056, 0.92),
+            (0.0195, 0.0052, 0.98),
+            (0.0245, 0.0044, 1.0),
+            (0.0270, 0.0039, 0.96),
+            (0.0275, 0.0, 0.92),
+        ],
+        24,
+    )
+
     p = os.path.join(OUT_DIR, "10_plug_dome_boot.glb")
-    write_glb(p, [barrel, boot])
+    write_glb(p, [barrel, boot, neon_barrel, neon_boot, pastel_barrel, pastel_boot])
     emitted.append(p)
 
     # 11. 11_spatial_gyro_gimbal.glb

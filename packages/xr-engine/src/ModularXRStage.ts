@@ -224,6 +224,9 @@ export class ModularXRStage {
   private readonly tmpQuat = new THREE.Quaternion();
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
+  private readonly tmpVecC = new THREE.Vector3();
+  private readonly zeroGInput: ZeroGInputState = { forward: 0, right: 0, ascend: 0, boost: false };
+  private lastHoverRaycastMs = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -236,7 +239,7 @@ export class ModularXRStage {
       alpha: true,
       powerPreference: 'high-performance'
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.02;
     this.renderer.xr.enabled = true;
@@ -980,8 +983,8 @@ export class ModularXRStage {
       ? this.renderer.xr.getCamera()
       : this.camera;
     activeCam.updateMatrixWorld(true);
-    const pos = new THREE.Vector3(ox, oy, oz).applyMatrix4(activeCam.matrixWorld);
-    group.position.copy(pos);
+    this.tmpVecC.set(ox, oy, oz).applyMatrix4(activeCam.matrixWorld);
+    group.position.copy(this.tmpVecC);
     activeCam.getWorldQuaternion(this.tmpQuat);
     group.quaternion.copy(this.tmpQuat);
   }
@@ -1479,6 +1482,7 @@ export class ModularXRStage {
     this.latestPeakL = 0;
     this.latestPeakR = 0;
     this.latestPortVoltages.fill(0);
+    this.cables3D.clearActivity();
   }
 
   pushTelemetry(
@@ -1601,6 +1605,7 @@ export class ModularXRStage {
     this.activeSkinId = skin.id;
     if (this.currentScene) {
       this.currentScene.stageSkinId = skin.id;
+      this.builder.setSkinId(skin.id);
       if (prevSkin.id !== skin.id) {
         const remapColor = (hex: string): string => {
           const idx = prevSkin.palette5.findIndex((p) => p.hex.toLowerCase() === hex.toLowerCase());
@@ -1621,6 +1626,8 @@ export class ModularXRStage {
         this.cables3D.syncCables(this.currentScene.cables, this.builder.jackMap, true);
         this.syncControlsFromScene();
       }
+    } else {
+      this.builder.setSkinId(skin.id);
     }
     applySkinToKitMaterials(this.mats, skin);
     this.cables3D.setSkin(skin, this.builder.jackMap);
@@ -1771,10 +1778,7 @@ export class ModularXRStage {
       this.palette3D.setHoveredAction(null);
     }
 
-    const padHits = this.raycaster.intersectObjects(
-      this.builder.stepPads.map((p) => p.hitMesh),
-      false
-    );
+    const padHits = this.raycaster.intersectObjects(this.builder.stepPadHitMeshes, false);
     if (padHits.length > 0) {
       const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
       const pad = this.builder.stepPadsByKey.get(key);
@@ -1791,10 +1795,7 @@ export class ModularXRStage {
       }
     }
 
-    const ctrlHits = this.raycaster.intersectObjects(
-      this.builder.controls.map((c) => c.hitMesh),
-      false
-    );
+    const ctrlHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
     if (ctrlHits.length > 0) {
       const key = String(ctrlHits[0]!.object.userData.controlKey ?? '');
       const ctrl = this.builder.controlsByKey.get(key);
@@ -1828,10 +1829,7 @@ export class ModularXRStage {
       }
     }
 
-    const jackHits = this.raycaster.intersectObjects(
-      this.builder.jacksList.map((j) => j.mesh),
-      false
-    );
+    const jackHits = this.raycaster.intersectObjects(this.builder.jackHitMeshes, false);
     if (jackHits.length > 0) {
       const key = String(jackHits[0]!.object.userData.jackKey ?? '');
       const jack = this.builder.jackMap.get(key);
@@ -2162,10 +2160,7 @@ export class ModularXRStage {
     }
 
     // 6. MatrixSeq16x4 step pads
-    const padHits = this.raycaster.intersectObjects(
-      this.builder.stepPads.map((p) => p.hitMesh),
-      false
-    );
+    const padHits = this.raycaster.intersectObjects(this.builder.stepPadHitMeshes, false);
     if (padHits.length > 0) {
       const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
       const pad = this.builder.stepPadsByKey.get(key);
@@ -2196,10 +2191,7 @@ export class ModularXRStage {
     }
 
     // 7. Knobs, Faders, LED Buttons
-    const ctrlHits = this.raycaster.intersectObjects(
-      this.builder.controls.map((c) => c.hitMesh),
-      false
-    );
+    const ctrlHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
     if (ctrlHits.length > 0) {
       const hitKey = String(ctrlHits[0]!.object.userData.controlKey ?? '');
       const ctrl = this.builder.controlsByKey.get(hitKey);
@@ -2246,10 +2238,7 @@ export class ModularXRStage {
     }
 
     // 8. Patch Sockets: Start pulling a new cable + illuminate internal LEDs of all valid destination sockets!
-    const jackHits = this.raycaster.intersectObjects(
-      this.builder.jacksList.map((j) => j.mesh),
-      false
-    );
+    const jackHits = this.raycaster.intersectObjects(this.builder.jackHitMeshes, false);
     if (jackHits.length > 0 && !this.performLock) {
       const key = String(jackHits[0]!.object.userData.jackKey ?? '');
       const jack = this.builder.jackMap.get(key);
@@ -2491,14 +2480,20 @@ export class ModularXRStage {
       }
 
       if (!this.dragMode) {
-        this.updateHoverFocus(false);
+        const now = performance.now();
+        if (now - this.lastHoverRaycastMs >= 28) {
+          this.lastHoverRaycastMs = now;
+          this.updateHoverFocus(false);
+        }
         return;
       }
 
       if (this.dragMode === 'control' && this.activeControl) {
         const dy = this.dragStartY - e.clientY;
         const scale = e.shiftKey ? 340 : 120;
-        const next = Math.max(0, Math.min(1, this.dragStartVal + dy / scale));
+        const rawNext = Math.max(0, Math.min(1, this.dragStartVal + dy / scale));
+        // Magnetic 12-o'clock center detent for bipolar knobs (Shift bypasses for fine-tuning)
+        const next = this.activeControl.bipolar && !e.shiftKey && Math.abs(rawNext - 0.5) < 0.025 ? 0.5 : rawNext;
         this.activeControl.value = next;
         this.activeControl.updateVisual(next);
         if (this.currentScene) {
@@ -2802,6 +2797,42 @@ export class ModularXRStage {
     window.addEventListener('keyup', (e) => {
       this.keysHeld.delete(e.code);
     });
+
+    this.canvas.addEventListener('dblclick', (e) => {
+      if (this.keyboard3D.isOpen || this.systemMenu3D.isOpen || this.contextMenu3D.isOpen) return;
+      this.setRayFromPointer(e);
+      const ctrlHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
+      if (ctrlHits.length === 0) return;
+      const key = String(ctrlHits[0]!.object.userData.controlKey ?? '');
+      const ctrl = this.builder.controlsByKey.get(key);
+      if (ctrl && (ctrl.kind === 'dial' || ctrl.kind === 'fader')) {
+        this.resetControlToDefault(ctrl);
+      }
+    });
+  }
+
+  private resetControlToDefault(ctrl: InteractiveControl3D): void {
+    if (!this.currentScene) return;
+    const targetVal = ctrl.bipolar ? 0.5 : ctrl.defaultValue;
+    this.history.recordMutation(this.currentScene, `RESET ${ctrl.nodeId}.${ctrl.paramId}`, () => {
+      const mod = this.currentScene!.modules.find((m) => m.id === ctrl.nodeId);
+      if (mod) mod.params[ctrl.paramId] = targetVal;
+    });
+    ctrl.value = targetVal;
+    ctrl.updateVisual(targetVal);
+    this.callbacks.onParamChange?.(ctrl.nodeId, ctrl.paramId, targetVal);
+    this.notifyHistory();
+    this.callbacks.onSceneMutated?.();
+    const valStr = this.formatControlReadout(ctrl, targetVal);
+    this.focusHud.showOnTarget(
+      ctrl.hitMesh,
+      this.camera,
+      `${ctrl.nodeId.toUpperCase()} · ${ctrl.label}`,
+      `${valStr} (RESET)`,
+      ctrl.color,
+      false
+    );
+    this.callbacks.onStatusReadout?.(`RESET ${ctrl.nodeId}.${ctrl.paramId} -> ${valStr}`);
   }
 
   private readonly tick = (nowMs: number): void => {
@@ -2822,7 +2853,8 @@ export class ModularXRStage {
       if (this.palette3D.isOpen) {
         leftCtrl.getWorldPosition(this.tmpVecA);
         leftCtrl.getWorldQuaternion(this.tmpQuat);
-        this.tmpVecA.add(new THREE.Vector3(0, 0.16, -0.08).applyQuaternion(this.tmpQuat));
+        this.tmpVecC.set(0, 0.16, -0.08).applyQuaternion(this.tmpQuat);
+        this.tmpVecA.add(this.tmpVecC);
         this.camera.getWorldQuaternion(this.tmpQuat);
         this.palette3D.attachToPose(this.tmpVecA, this.tmpQuat);
 
@@ -2838,16 +2870,42 @@ export class ModularXRStage {
       }
 
       // XR Face Buttons per user rule A4:
-      // Right A = Undo, Right B = Redo, Left X = Context Menu (or Delete held cable!), Left Y = Cable Visibility
+      // Right A = Undo, Right B = Redo (or Trigger+B = Reset aimed/held knob to 0/default),
+      // Left X = Context Menu (or Delete held cable!), Left Y = Cable Visibility (or Trigger+Y = Reset knob)
+      const rightTriggerHeld = Boolean(rightSrc?.gamepad?.buttons[0]?.pressed);
       const aPressed = Boolean(rightSrc?.gamepad?.buttons[4]?.pressed);
       const bPressed = Boolean(rightSrc?.gamepad?.buttons[5]?.pressed);
       const xPressed = Boolean(leftSrc?.gamepad?.buttons[4]?.pressed);
       const yPressed = Boolean(leftSrc?.gamepad?.buttons[5]?.pressed);
 
+      const tryXrResetAimedControl = (src: XRInputSource | null): boolean => {
+        let targetCtrl = this.activeControl;
+        if (!targetCtrl) {
+          this.aimRayFromController(rightCtrl);
+          const cHits = this.raycaster.intersectObjects(this.builder.controlHitMeshes, false);
+          if (cHits.length > 0) {
+            const key = String(cHits[0]!.object.userData.controlKey ?? '');
+            targetCtrl = this.builder.controlsByKey.get(key) ?? null;
+          }
+        }
+        if (targetCtrl && (targetCtrl.kind === 'dial' || targetCtrl.kind === 'fader')) {
+          this.resetControlToDefault(targetCtrl);
+          const actuator = (src?.gamepad as (Gamepad & { hapticActuators?: Array<{ pulse?: (v: number, d: number) => void }> }) | undefined)
+            ?.hapticActuators?.[0];
+          actuator?.pulse?.(0.55, 28);
+          return true;
+        }
+        return false;
+      };
+
       if (aPressed && !this.xrBtnLatched.a) this.undo();
       this.xrBtnLatched.a = aPressed;
 
-      if (bPressed && !this.xrBtnLatched.b) this.redo();
+      if (bPressed && !this.xrBtnLatched.b) {
+        if (!(rightTriggerHeld && tryXrResetAimedControl(rightSrc ?? null))) {
+          this.redo();
+        }
+      }
       this.xrBtnLatched.b = bPressed;
 
       if (xPressed && !this.xrBtnLatched.x) {
@@ -2861,7 +2919,9 @@ export class ModularXRStage {
       this.xrBtnLatched.x = xPressed;
 
       if (yPressed && !this.xrBtnLatched.y) {
-        this.cycleCableVisibility();
+        if (!(rightTriggerHeld && tryXrResetAimedControl(leftSrc ?? null))) {
+          this.cycleCableVisibility();
+        }
       }
       this.xrBtnLatched.y = yPressed;
 
@@ -2935,19 +2995,18 @@ export class ModularXRStage {
       }
     }
 
-    const input: ZeroGInputState = {
-      forward: (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp') ? 1 : 0) -
-        (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown') ? 1 : 0),
-      right:
-        this.uiStrafeThrust +
-        (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0) -
-        (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft') ? 1 : 0),
-      ascend:
-        this.uiAscendThrust +
-        (this.keysHeld.has('KeyE') || this.keysHeld.has('Space') ? 1 : 0) -
-        (this.keysHeld.has('KeyQ') || this.keysHeld.has('KeyC') ? 1 : 0),
-      boost: this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight')
-    };
+    const input = this.zeroGInput;
+    input.forward = (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp') ? 1 : 0) -
+      (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown') ? 1 : 0);
+    input.right =
+      this.uiStrafeThrust +
+      (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0) -
+      (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft') ? 1 : 0);
+    input.ascend =
+      this.uiAscendThrust +
+      (this.keysHeld.has('KeyE') || this.keysHeld.has('Space') ? 1 : 0) -
+      (this.keysHeld.has('KeyQ') || this.keysHeld.has('KeyC') ? 1 : 0);
+    input.boost = this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight');
 
     if (!this.keyboard3D.isOpen && (input.forward !== 0 || input.right !== 0 || input.ascend !== 0 || this.locomotion.velocity.lengthSq() > 1e-5)) {
       this.tmpVecA.copy(this.locomotion.rigGroup.position);

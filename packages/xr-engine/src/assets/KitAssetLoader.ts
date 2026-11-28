@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { STUDIO_SURFACES, type StageSkinTokens } from '@modularxr/scene-schema';
+import { createPreviewSolidMaterial } from '../shaders/materials.js';
 
 export const KIT_FILES = [
   '01_case_7u_ribbed.glb',
@@ -22,16 +23,73 @@ export const KIT_FILES = [
 export type KitFileName = (typeof KIT_FILES)[number];
 
 export interface SharedKitMaterials {
-  chassisDark: THREE.MeshStandardMaterial;
-  satinSilverPanel: THREE.MeshStandardMaterial;
-  matteBlackPanel: THREE.MeshStandardMaterial;
-  stainlessMachined: THREE.MeshStandardMaterial;
-  darkShaft: THREE.MeshStandardMaterial;
-  knurledBody: THREE.MeshStandardMaterial;
-  recessedWell: THREE.MeshStandardMaterial;
-  hollowBore: THREE.MeshStandardMaterial;
-  speakerCabinet: THREE.MeshStandardMaterial;
-  speakerCone: THREE.MeshStandardMaterial;
+  chassisDark: THREE.Material;
+  satinSilverPanel: THREE.Material;
+  matteBlackPanel: THREE.Material;
+  stainlessMachined: THREE.Material;
+  darkShaft: THREE.Material;
+  knurledBody: THREE.Material;
+  recessedWell: THREE.Material;
+  hollowBore: THREE.Material;
+  speakerCabinet: THREE.Material;
+  speakerCone: THREE.Material;
+}
+
+export function createPreviewKitMaterials(): SharedKitMaterials {
+  return {
+    chassisDark: createPreviewSolidMaterial({
+      baseColor: [0.09, 0.105, 0.135],
+      metalness: 0.88,
+      roughness: 0.34
+    }),
+    satinSilverPanel: createPreviewSolidMaterial({
+      baseColor: [0.83, 0.86, 0.90],
+      metalness: 0.92,
+      roughness: 0.23,
+      brushed: true
+    }),
+    matteBlackPanel: createPreviewSolidMaterial({
+      baseColor: [0.085, 0.098, 0.125],
+      metalness: 0.78,
+      roughness: 0.40
+    }),
+    stainlessMachined: createPreviewSolidMaterial({
+      baseColor: [0.82, 0.86, 0.90],
+      metalness: 0.96,
+      roughness: 0.18
+    }),
+    darkShaft: createPreviewSolidMaterial({
+      baseColor: [0.85, 0.88, 0.92],
+      metalness: 0.96,
+      roughness: 0.18
+    }),
+    knurledBody: createPreviewSolidMaterial({
+      baseColor: [0.11, 0.125, 0.16],
+      metalness: 0.55,
+      roughness: 0.38,
+      knurl: true
+    }),
+    recessedWell: createPreviewSolidMaterial({
+      baseColor: [0.035, 0.04, 0.05],
+      metalness: 0.5,
+      roughness: 0.65
+    }),
+    hollowBore: createPreviewSolidMaterial({
+      baseColor: [0.015, 0.015, 0.02],
+      metalness: 0.2,
+      roughness: 0.8
+    }),
+    speakerCabinet: createPreviewSolidMaterial({
+      baseColor: [0.09, 0.105, 0.135],
+      metalness: 0.78,
+      roughness: 0.38
+    }),
+    speakerCone: createPreviewSolidMaterial({
+      baseColor: [0.14, 0.16, 0.20],
+      metalness: 0.65,
+      roughness: 0.32
+    })
+  };
 }
 
 export function createSharedKitMaterials(): SharedKitMaterials {
@@ -100,11 +158,13 @@ export function createSharedKitMaterials(): SharedKitMaterials {
 }
 
 export function applySkinToKitMaterials(mats: SharedKitMaterials, skin: StageSkinTokens): void {
-  const apply = (mat: THREE.MeshStandardMaterial, spec: { color: string; metalness: number; roughness: number }) => {
-    mat.color.set(spec.color);
-    mat.metalness = spec.metalness;
-    mat.roughness = spec.roughness;
-    mat.needsUpdate = true;
+  const apply = (mat: THREE.Material, spec: { color: string; metalness: number; roughness: number }) => {
+    if (mat instanceof THREE.MeshStandardMaterial) {
+      mat.color.set(spec.color);
+      mat.metalness = spec.metalness;
+      mat.roughness = spec.roughness;
+      mat.needsUpdate = true;
+    }
   };
   apply(mats.chassisDark, skin.surfaces.chassisExtrusion);
   apply(mats.satinSilverPanel, skin.surfaces.satinPanel);

@@ -88,10 +88,10 @@ export const STAGE_SKINS: readonly StageSkinTokens[] = [
       speakerCone: { color: '#1F2533', metalness: 0.48, roughness: 0.30 }
     },
     cable: {
-      radiusM: 0.0074,
-      sheathTint: '#1D2433',
-      sheathOpacity: 0.86,
-      coreGlow: 1.75
+      radiusM: 0.0072,
+      sheathTint: '#171C26',
+      sheathOpacity: 0.58,
+      coreGlow: 0.88
     }
   },
   {

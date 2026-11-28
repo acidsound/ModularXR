@@ -12,6 +12,7 @@ export interface ModuleParamDescriptor {
   label: string;
   kind: 'dial' | 'fader' | 'led_button';
   defaultNorm: number;
+  bipolar?: boolean;
   primary?: boolean;
   steps?: number;
   stateLabels?: readonly string[];
@@ -104,7 +105,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
     params: [
       { id: 'swing', label: 'SWING', kind: 'dial', defaultNorm: 0.12, formatValue: (n) => `${Math.round(n * 40)}%` },
       { id: 'gate_len', label: 'GATE', kind: 'dial', defaultNorm: 0.48, formatValue: (n) => `${Math.round((0.1 + n * 0.8) * 100)}%` },
-      { id: 'transpose', label: 'TRANSP', kind: 'dial', defaultNorm: 0.5, formatValue: (n) => `${Math.round((n - 0.5) * 48)} ST` },
+      { id: 'transpose', label: 'TRANSP', kind: 'dial', defaultNorm: 0.5, bipolar: true, formatValue: (n) => `${Math.round((n - 0.5) * 48)} ST` },
       { id: 'accent', label: 'ACCENT', kind: 'dial', defaultNorm: 0.72, primary: true, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'run', label: 'RUN', kind: 'led_button', defaultNorm: 1.0, steps: 2, stateLabels: ['STOP', 'RUN'] },
       { id: 'preset', label: 'PAT', kind: 'led_button', defaultNorm: 0.0, steps: 4, stateLabels: ['P1', 'P2', 'P3', 'P4'] }
@@ -127,7 +128,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
     params: [
       { id: 'scale', label: 'SCALE', kind: 'led_button', defaultNorm: 0.4, steps: 6, stateLabels: ['MAJ', 'MIN', 'PENT', 'HARM', 'WHOLE', 'CHRM'] },
       { id: 'root', label: 'ROOT', kind: 'dial', defaultNorm: 0.0, formatValue: (n) => ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][Math.round(n * 11)] ?? 'C' },
-      { id: 'octave', label: 'OCTAVE', kind: 'dial', defaultNorm: 0.5, formatValue: (n) => `${Math.round((n - 0.5) * 6)} OCT` },
+      { id: 'octave', label: 'OCTAVE', kind: 'dial', defaultNorm: 0.5, bipolar: true, formatValue: (n) => `${Math.round((n - 0.5) * 6)} OCT` },
       { id: 'bypass', label: 'BYPASS', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['ACTIVE', 'BYP'] }
     ]
   },
@@ -148,8 +149,8 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'sub_out', label: 'SUB', direction: 'output', signalHint: 'audio' }
     ],
     params: [
-      { id: 'coarse', label: 'COARSE', kind: 'dial', defaultNorm: 0.5, primary: true, formatValue: (n) => `${((n - 0.5) * 48).toFixed(1)} ST` },
-      { id: 'fine', label: 'FINE', kind: 'dial', defaultNorm: 0.5, formatValue: (n) => `${((n - 0.5) * 200).toFixed(0)} CT` },
+      { id: 'coarse', label: 'COARSE', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${((n - 0.5) * 48).toFixed(1)} ST` },
+      { id: 'fine', label: 'FINE', kind: 'dial', defaultNorm: 0.5, bipolar: true, formatValue: (n) => `${((n - 0.5) * 200).toFixed(0)} CT` },
       { id: 'morph', label: 'MORPH', kind: 'dial', defaultNorm: 0.65, primary: true, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'fm_depth', label: 'FM AMT', kind: 'dial', defaultNorm: 0.22, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'fm_mode', label: 'TZ FM', kind: 'led_button', defaultNorm: 1.0, steps: 2, stateLabels: ['EXP', 'TZ LIN'] },
@@ -175,7 +176,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'cutoff', label: 'CUTOFF', kind: 'dial', defaultNorm: 0.62, primary: true, formatValue: (n) => `${Math.round(20 * Math.pow(900, n))} HZ` },
       { id: 'res', label: 'RES', kind: 'dial', defaultNorm: 0.36, formatValue: (n) => `${Math.round(n * 105)}%` },
       { id: 'drive', label: 'DRIVE', kind: 'dial', defaultNorm: 0.25, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'env_amt', label: 'ENV AMT', kind: 'dial', defaultNorm: 0.775, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
+      { id: 'env_amt', label: 'ENV AMT', kind: 'dial', defaultNorm: 0.775, bipolar: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
       { id: 'mode', label: 'MODE', kind: 'led_button', defaultNorm: 0.0, steps: 4, stateLabels: ['LP24', 'LP12', 'BP12', 'HP24'] }
     ]
   },
@@ -294,7 +295,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'row2_mix', label: 'ROW B', kind: 'dial', defaultNorm: 0.65, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'row3_mix', label: 'ROW C', kind: 'dial', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'row4_mix', label: 'ROW D', kind: 'dial', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'cross_tilt', label: 'CROSS', kind: 'dial', defaultNorm: 0.5, primary: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
+      { id: 'cross_tilt', label: 'CROSS', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
       { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 1.0, steps: 2, stateLabels: ['UNI', 'BI'] }
     ]
   },
@@ -313,7 +314,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'out', label: 'OUT', direction: 'output', signalHint: 'audio' }
     ],
     params: [
-      { id: 'pitch', label: 'PITCH', kind: 'dial', defaultNorm: 0.5, primary: true, formatValue: (n) => `${((n - 0.5) * 4).toFixed(2)} OCT` },
+      { id: 'pitch', label: 'PITCH', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${((n - 0.5) * 4).toFixed(2)} OCT` },
       { id: 'start', label: 'START', kind: 'dial', defaultNorm: 0.0, formatValue: (n) => `${Math.round(n * 90)}%` },
       { id: 'decay', label: 'DECAY', kind: 'dial', defaultNorm: 0.72, formatValue: (n) => `${Math.round((0.05 + n * 0.95) * 100)}%` },
       { id: 'drive', label: 'DRIVE', kind: 'dial', defaultNorm: 0.25, formatValue: (n) => `${Math.round(n * 100)}%` },
@@ -451,9 +452,9 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'out_r', label: 'OUT R', direction: 'output', signalHint: 'audio' }
     ],
     params: [
-      { id: 'pos_x', label: 'POS X', kind: 'dial', defaultNorm: 0.5, primary: true, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
-      { id: 'pos_y', label: 'POS Y', kind: 'dial', defaultNorm: 0.5, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
-      { id: 'pos_z', label: 'POS Z', kind: 'dial', defaultNorm: 0.25, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
+      { id: 'pos_x', label: 'POS X', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
+      { id: 'pos_y', label: 'POS Y', kind: 'dial', defaultNorm: 0.5, bipolar: true, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
+      { id: 'pos_z', label: 'POS Z', kind: 'dial', defaultNorm: 0.25, bipolar: true, formatValue: (n) => `${((n - 0.5) * 2).toFixed(2)}` },
       { id: 'spread', label: 'WIDTH', kind: 'dial', defaultNorm: 0.75, formatValue: (n) => `${Math.round(n * 100)}%` },
       { id: 'orbit_auto', label: 'ORBIT', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['MANUAL', 'ORBIT'] }
     ]
@@ -474,7 +475,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
     ],
     params: [
       { id: 'volume', label: 'VOLUME', kind: 'dial', defaultNorm: 0.85, primary: true, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'bass', label: 'BASS', kind: 'dial', defaultNorm: 0.55, formatValue: (n) => `${Math.round((n - 0.5) * 12)} DB` },
+      { id: 'bass', label: 'BASS', kind: 'dial', defaultNorm: 0.55, bipolar: true, formatValue: (n) => `${Math.round((n - 0.5) * 12)} DB` },
       { id: 'mute', label: 'MUTE', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['LIVE', 'MUTE'] }
     ]
   }

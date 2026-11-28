@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { getStageSkin, type MxrCable, type StageSkinTokens } from '@modularxr/scene-schema';
 import type { KitAssetLoader } from '../assets/KitAssetLoader.js';
-import { createContainedCoreCableMaterial } from '../shaders/materials.js';
+import { createContainedCoreCableMaterial, createPreviewSolidMaterial } from '../shaders/materials.js';
 
 export const DEFAULT_CABLE_RADIUS_M = 0.0028;
 export const PLUG_THROAT_OFFSET_M = 0.0215;
@@ -155,10 +155,14 @@ interface RenderedCable {
   group: THREE.Group;
   plugA: THREE.Group;
   plugB: THREE.Group;
+  barrels: THREE.Mesh[];
+  boots: THREE.Mesh[];
   plugHits: THREE.Object3D[];
   tubeMesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   bootMat: THREE.MeshStandardMaterial;
+  neonBootMat: THREE.ShaderMaterial;
+  activity: number;
   fromKey: string;
   toKey: string;
 }
@@ -170,6 +174,7 @@ export class CableSystem3D {
   private ghostMesh: THREE.Mesh | null = null;
   private visibilityMode: CableVisibilityMode = 'solid';
   private activeSkin: StageSkinTokens = getStageSkin('studio_metal');
+  private readonly previewBarrelMat: THREE.ShaderMaterial;
   private suppressedCableId: string | null = null;
   private readonly tmpP0 = new THREE.Vector3();
   private readonly tmpN0 = new THREE.Vector3();
@@ -183,6 +188,12 @@ export class CableSystem3D {
     private readonly stainlessMat: THREE.Material
   ) {
     this.group.name = 'patch_cables_3d';
+    this.previewBarrelMat = createPreviewSolidMaterial({
+      baseColor: [0.80, 0.84, 0.88],
+      metalness: 0.96,
+      roughness: 0.22,
+      knurl: true
+    });
   }
 
   get currentVisibilityMode(): CableVisibilityMode {
@@ -214,12 +225,37 @@ export class CableSystem3D {
     return next;
   }
 
+  private getPlugPartsForSkin(skinId: StageSkinTokens['id']): { barrelName: string; bootName: string; throatOffset: number } {
+    if (skinId === 'neon_preview') {
+      return { barrelName: 'neon_barrel', bootName: 'neon_boot', throatOffset: 0.033 };
+    }
+    if (skinId === 'pastel_ceramic') {
+      return { barrelName: 'pastel_barrel', bootName: 'pastel_boot', throatOffset: 0.024 };
+    }
+    return { barrelName: 'dome_barrel', bootName: 'strain_boot', throatOffset: PLUG_THROAT_OFFSET_M };
+  }
+
   setSkin(skin: StageSkinTokens, jackMap: ReadonlyMap<string, JackWorldBinding>): void {
+    const prevId = this.activeSkin.id;
     const radiusChanged = Math.abs(this.activeSkin.cable.radiusM - skin.cable.radiusM) > 1e-5;
     this.activeSkin = skin;
+    const isNeon = skin.id === 'neon_preview';
+    const barrelMat = isNeon ? this.previewBarrelMat : this.stainlessMat;
+    const parts = this.getPlugPartsForSkin(skin.id);
+    const barrelGeom = this.kit.getGeometry('10_plug_dome_boot.glb', parts.barrelName);
+    const bootGeom = this.kit.getGeometry('10_plug_dome_boot.glb', parts.bootName);
+
     for (const item of this.items.values()) {
       item.material.uniforms.uCoreGlow!.value = skin.cable.coreGlow;
       item.material.uniforms.uSheathTint!.value.set(skin.cable.sheathTint);
+      for (const b of item.barrels) {
+        b.material = barrelMat;
+        if (barrelGeom && prevId !== skin.id) b.geometry = barrelGeom;
+      }
+      for (const bt of item.boots) {
+        bt.material = isNeon ? item.neonBootMat : item.bootMat;
+        if (bootGeom && prevId !== skin.id) bt.geometry = bootGeom;
+      }
       this.applyVisibilityToItem(item);
     }
     if (this.ghostMesh) {
@@ -227,31 +263,37 @@ export class CableSystem3D {
       gm.uniforms.uCoreGlow!.value = skin.cable.coreGlow;
       gm.uniforms.uSheathTint!.value.set(skin.cable.sheathTint);
     }
-    if (radiusChanged) {
+    if (radiusChanged || prevId !== skin.id) {
       this.refreshTransforms(jackMap);
     }
   }
 
   private applyVisibilityToItem(item: RenderedCable): void {
     item.group.visible = item.cable.id !== this.suppressedCableId;
+    const bootGlow = 0.04 + 0.42 * item.activity;
     if (this.visibilityMode === 'plugs_only') {
       item.tubeMesh.visible = false;
-      item.bootMat.emissiveIntensity = 0.65;
+      item.bootMat.emissiveIntensity = Math.max(0.22, bootGlow * 1.3);
     } else if (this.visibilityMode === 'ghost') {
       item.tubeMesh.visible = true;
       item.material.uniforms.uOpacity!.value = 0.14;
-      item.material.transparent = true;
-      item.material.depthWrite = false;
-      item.material.needsUpdate = true;
-      item.bootMat.emissiveIntensity = 0.45;
+      if (!item.material.transparent) {
+        item.material.transparent = true;
+        item.material.depthWrite = false;
+        item.material.needsUpdate = true;
+      }
+      item.bootMat.emissiveIntensity = Math.max(0.14, bootGlow);
     } else {
       item.tubeMesh.visible = true;
       const op = this.activeSkin.cable.sheathOpacity;
       item.material.uniforms.uOpacity!.value = op;
-      item.material.transparent = op < 0.99;
-      item.material.depthWrite = op >= 0.99;
-      item.material.needsUpdate = true;
-      item.bootMat.emissiveIntensity = 0.28;
+      const wantTrans = op < 0.99;
+      if (item.material.transparent !== wantTrans) {
+        item.material.transparent = wantTrans;
+        item.material.depthWrite = !wantTrans;
+        item.material.needsUpdate = true;
+      }
+      item.bootMat.emissiveIntensity = bootGlow;
     }
   }
 
@@ -260,7 +302,8 @@ export class CableSystem3D {
     plugGroup.position.copy(pos);
     this.qAlign.setFromUnitVectors(this.zAxis, unitN);
     plugGroup.quaternion.copy(this.qAlign);
-    return pos.clone().addScaledVector(unitN, PLUG_THROAT_OFFSET_M);
+    const { throatOffset } = this.getPlugPartsForSkin(this.activeSkin.id);
+    return pos.clone().addScaledVector(unitN, throatOffset);
   }
 
   private rebuildPlugHitList(): void {
@@ -277,6 +320,7 @@ export class CableSystem3D {
         item.tubeMesh.geometry.dispose();
         item.material.dispose();
         item.bootMat.dispose();
+        item.neonBootMat.dispose();
         this.group.remove(item.group);
         this.items.delete(id);
       }
@@ -305,11 +349,22 @@ export class CableSystem3D {
           metalness: 0.18,
           vertexColors: true
         });
+        const neonBootMat = createPreviewSolidMaterial({
+          baseColor: cable.color,
+          metalness: 0.28,
+          roughness: 0.42,
+          emissive: cable.color,
+          neonGlow: 0.06
+        });
 
-        const makePlug = (end: 'from' | 'to', jKey: string): { plug: THREE.Group; hits: THREE.Object3D[] } => {
+        const isNeon = this.activeSkin.id === 'neon_preview';
+        const barrelMat = isNeon ? this.previewBarrelMat : this.stainlessMat;
+        const activeBootMat: THREE.Material = isNeon ? neonBootMat : bootMat;
+        const parts = this.getPlugPartsForSkin(this.activeSkin.id);
+        const makePlug = (end: 'from' | 'to', jKey: string): { plug: THREE.Group; barrel: THREE.Mesh; boot: THREE.Mesh; hits: THREE.Object3D[] } => {
           const plug = new THREE.Group();
-          const barrel = this.kit.createMesh('10_plug_dome_boot.glb', 'dome_barrel', this.stainlessMat);
-          const boot = this.kit.createMesh('10_plug_dome_boot.glb', 'strain_boot', bootMat);
+          const barrel = this.kit.createMesh('10_plug_dome_boot.glb', parts.barrelName, barrelMat);
+          const boot = this.kit.createMesh('10_plug_dome_boot.glb', parts.bootName, activeBootMat);
           const hitPad = new THREE.Mesh(
             new THREE.PlaneGeometry(0.024, 0.024),
             new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide })
@@ -320,7 +375,7 @@ export class CableSystem3D {
           boot.userData = { plugInfo: meta, cableId: cable.id };
           hitPad.userData = { plugInfo: meta, cableId: cable.id };
           plug.add(barrel, boot, hitPad);
-          return { plug, hits: [hitPad, boot, barrel] };
+          return { plug, barrel, boot, hits: [hitPad, boot, barrel] };
         };
 
         const pA = makePlug('from', fromKey);
@@ -335,7 +390,9 @@ export class CableSystem3D {
           cable.color,
           this.activeSkin.cable.sheathOpacity,
           this.activeSkin.cable.coreGlow,
-          this.activeSkin.cable.sheathTint
+          this.activeSkin.cable.sheathTint,
+          0.80,
+          0.0
         );
         const tubeMesh = new THREE.Mesh(geom, mat);
         tubeMesh.userData = { cableId: cable.id };
@@ -348,10 +405,14 @@ export class CableSystem3D {
           group: g,
           plugA: pA.plug,
           plugB: pB.plug,
+          barrels: [pA.barrel, pB.barrel],
+          boots: [pA.boot, pB.boot],
           plugHits: [...pA.hits, ...pB.hits],
           tubeMesh,
           material: mat,
           bootMat,
+          neonBootMat,
+          activity: 0.0,
           fromKey,
           toKey
         };
@@ -364,6 +425,9 @@ export class CableSystem3D {
         existing.material.uniforms.uColor!.value.set(cable.color);
         existing.bootMat.color.set(cable.color);
         existing.bootMat.emissive.set(cable.color);
+        const nc = new THREE.Color(cable.color);
+        existing.neonBootMat.uniforms.uBaseColor!.value.set(nc.r, nc.g, nc.b);
+        existing.neonBootMat.uniforms.uEmissive!.value.set(nc.r, nc.g, nc.b);
         for (let i = 0; i < existing.plugHits.length; i++) {
           const end: 'from' | 'to' = i < 3 ? 'from' : 'to';
           existing.plugHits[i]!.userData = {
@@ -414,7 +478,14 @@ export class CableSystem3D {
     const pStart = startPos.clone().addScaledVector(startNorm.clone().normalize(), 0.014);
     const geom = buildSweptTubeGeometry(pStart, startNorm, endPos, nEnd, 0.035, DEFAULT_CABLE_RADIUS_M, 24, 10);
     if (!this.ghostMesh) {
-      const mat = createContainedCoreCableMaterial(colorHex, 0.92);
+      const mat = createContainedCoreCableMaterial(
+        colorHex,
+        0.92,
+        this.activeSkin.cable.coreGlow,
+        this.activeSkin.cable.sheathTint,
+        0.80,
+        0.85
+      );
       this.ghostMesh = new THREE.Mesh(geom, mat);
       this.group.add(this.ghostMesh);
     } else {
@@ -425,12 +496,36 @@ export class CableSystem3D {
     }
   }
 
+  clearActivity(): void {
+    for (const item of this.items.values()) {
+      item.activity = 0.0;
+      item.material.uniforms.uSignal!.value = 0.0;
+      item.material.uniforms.uActivity!.value = 0.0;
+      item.neonBootMat.uniforms.uNeonGlow!.value = 0.02;
+      if (this.visibilityMode === 'solid') {
+        item.bootMat.emissiveIntensity = 0.04;
+      }
+    }
+  }
+
   updateTelemetry(timeSec: number, portVoltages: Float32Array, jackMap: ReadonlyMap<string, JackWorldBinding>): void {
     for (const item of this.items.values()) {
       item.material.uniforms.uTime!.value = timeSec;
       const jack = jackMap.get(item.fromKey);
       const rawV = jack ? (portVoltages[jack.nodeIndex * 8 + jack.portIndex] ?? 0) : 0;
+      const absV = Math.abs(rawV);
+      const instantAct = absV <= 0.015 ? 0.0 : Math.min(1.0, (absV - 0.015) / 0.22);
+      // Fast attack on current onset, smooth ~0.25s release to dimmed idle state when silent/stopped
+      const nextAct = instantAct > item.activity
+        ? item.activity + (instantAct - item.activity) * 0.65
+        : item.activity * 0.84;
+      item.activity = nextAct < 0.008 ? 0.0 : nextAct;
       item.material.uniforms.uSignal!.value = rawV / 5.0;
+      item.material.uniforms.uActivity!.value = item.activity;
+      item.neonBootMat.uniforms.uNeonGlow!.value = 0.02 + 0.34 * item.activity;
+      if (this.visibilityMode === 'solid') {
+        item.bootMat.emissiveIntensity = 0.04 + 0.42 * item.activity;
+      }
     }
     if (this.ghostMesh && this.ghostMesh.visible) {
       (this.ghostMesh.material as THREE.ShaderMaterial).uniforms.uTime!.value = timeSec;

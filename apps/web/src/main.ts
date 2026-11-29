@@ -21,6 +21,8 @@ import {
   type SavedSceneSlotSummary
 } from '@modularxr/xr-engine';
 
+import { createSceneLink, loadSceneLink } from './shareScene.js';
+
 const BASE = import.meta.env.BASE_URL;
 const WORKLET_URL = `${BASE}audio-worklet/workletProcessor.js`;
 const WASM_URL = `${BASE}audio-worklet/dsp-core.wasm`;
@@ -54,6 +56,16 @@ const mxrClose = document.getElementById('mxr-close') as HTMLButtonElement;
 const mxrExportBtn = document.getElementById('mxr-export-btn') as HTMLButtonElement;
 const mxrApplyBtn = document.getElementById('mxr-apply-btn') as HTMLButtonElement;
 const mxrTextarea = document.getElementById('mxr-textarea') as HTMLTextAreaElement;
+
+const shareDrawer = document.getElementById('share-drawer') as HTMLElement;
+const shareStatus = document.getElementById('share-status') as HTMLElement;
+const shareChallenge = document.getElementById('share-challenge') as HTMLElement;
+const shareUrl = document.getElementById('share-url') as HTMLInputElement;
+const shareCopy = document.getElementById('share-copy') as HTMLButtonElement;
+const shareExport = document.getElementById('share-export') as HTMLButtonElement;
+let shareRequest: AbortController | undefined;
+let loadRequest: AbortController | undefined;
+let shareSnapshot: MxrScene | undefined;
 
 const strafeLeftBtn = document.getElementById('strafe-left-btn') as HTMLButtonElement;
 const ascendBtn = document.getElementById('ascend-btn') as HTMLButtonElement;
@@ -158,6 +170,7 @@ const stage = new ModularXRStage(canvas, {
         : JSON.stringify(scene, null, 2);
     })();
   },
+  onRequestShareScene: (sc) => { void openShareDrawer(sc); },
   onRequestPanic: (sc) => {
     host.panic(sc);
   },
@@ -326,9 +339,10 @@ descendBtn.addEventListener('pointerleave', () => stage.setAscendThrust(0));
 descendBtn.addEventListener('pointercancel', () => stage.setAscendThrust(0));
 
 function closeDrawers(except?: HTMLElement): void {
-  for (const el of [paletteModalBackdrop, sdkDrawer, mxrDrawer]) {
+  for (const el of [paletteModalBackdrop, sdkDrawer, mxrDrawer, shareDrawer]) {
     if (el !== except) el.classList.add('hidden');
   }
+  if (except !== shareDrawer) shareRequest?.abort();
   if (except !== paletteModalBackdrop && isMobileViewport()) {
     paletteBtn.classList.remove('btn-primary');
   }
@@ -346,6 +360,57 @@ paletteModalBackdrop.addEventListener('click', (e) => {
 sdkClose.addEventListener('click', () => sdkDrawer.classList.add('hidden'));
 mxrClose.addEventListener('click', () => mxrDrawer.classList.add('hidden'));
 
+document.getElementById('share-close')?.addEventListener('click', () => {
+  shareRequest?.abort();
+  shareDrawer.classList.add('hidden');
+  menuBtn.focus();
+});
+
+async function openShareDrawer(sc: MxrScene): Promise<void> {
+  shareRequest?.abort();
+  const request = new AbortController();
+  shareRequest = request;
+  shareSnapshot = structuredClone(sc);
+  closeDrawers(shareDrawer);
+  shareDrawer.classList.remove('hidden');
+  shareUrl.value = '';
+  shareUrl.hidden = true;
+  shareCopy.disabled = true;
+  shareStatus.textContent = 'CREATING LINK…';
+  try {
+    const url = await createSceneLink(shareSnapshot, shareChallenge, request.signal);
+    request.signal.throwIfAborted();
+    shareUrl.value = url;
+    shareUrl.hidden = false;
+    shareCopy.disabled = false;
+    shareStatus.textContent = '';
+  } catch (cause) {
+    if (request.signal.aborted) return;
+    shareStatus.textContent = cause instanceof Error ? cause.message : 'Could not create a link.';
+  }
+}
+
+shareCopy.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(shareUrl.value);
+    shareStatus.textContent = 'LINK COPIED';
+  } catch {
+    shareUrl.focus();
+    shareUrl.select();
+    shareStatus.textContent = 'SELECTED. COPY THE LINK TO SHARE IT.';
+  }
+});
+
+shareExport.addEventListener('click', () => {
+  if (!shareSnapshot) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(shareSnapshot, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'ModularXR.mxr';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 mxrExportBtn.addEventListener('click', async () => {
   mxrTextarea.value = host.running
     ? (await host.exportMxrJson()) || JSON.stringify(scene, null, 2)
@@ -359,10 +424,14 @@ mxrApplyBtn.addEventListener('click', () => {
     alert(check.errors.join('\n'));
     return;
   }
-  scene = parsed;
-  stage.loadScene(scene, true);
-  host.loadScene(scene);
+  applyScene(parsed);
 });
+
+function applyScene(nextScene: MxrScene): void {
+  stage.loadScene(nextScene, true);
+  scene = nextScene;
+  host.loadScene(scene);
+}
 
 loadWavefolderBtn.addEventListener('click', async () => {
   const [mRes, wRes] = await Promise.all([
@@ -455,7 +524,25 @@ function renderCatalog(): void {
 }
 
 renderCatalog();
-void (async () => {
-  await stage.init(`${BASE}assets/kit`);
-  stage.loadScene(scene, true);
-})();
+const stageReady = stage.init(`${BASE}assets/kit`).then(() => stage.loadScene(scene, true));
+
+async function restoreSharedScene(): Promise<void> {
+  loadRequest?.abort();
+  const request = new AbortController();
+  loadRequest = request;
+  await stageReady;
+  if (request.signal.aborted) return;
+  try {
+    const restored = await loadSceneLink(location.hash, request.signal);
+    request.signal.throwIfAborted();
+    if (!restored) return;
+    applyScene(restored);
+    statusReadout.textContent = 'SHARED SCENE LOADED';
+  } catch (cause) {
+    if (request.signal.aborted) return;
+    statusReadout.textContent = cause instanceof Error ? cause.message : 'Could not open the scene link.';
+  }
+}
+
+window.addEventListener('hashchange', () => { void restoreSharedScene(); });
+void restoreSharedScene();

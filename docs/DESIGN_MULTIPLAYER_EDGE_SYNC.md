@@ -158,25 +158,36 @@ Sent over WebRTC DataChannel `label: "mxr-fast"` (`ordered: false, maxRetransmit
 
 | Method & Path | Purpose | Request / Response |
 | :--- | :--- | :--- |
-| `POST /api/scenes` | Upload `.mxr` JSON (up to 512 KB) to R2 | Body: `MxrScene` JSON → `201 { id: "<10-char base62 of sha256>", url: "https://.../ModularXR/#s=<id>" }` |
+| `POST /api/scenes` | Upload `.mxr` JSON (up to 512 KB) to R2 | Header `X-Turnstile-Token` and body `MxrScene` JSON → `201 { id: "<10-char base62 of sha256>", url: "https://.../ModularXR/#s=<id>" }` |
 | `GET /api/scenes/:id` | Fetch immutable shared `.mxr` scene | `200 application/vnd.modularxr.scene+json` (`Cache-Control: public, max-age=31536000, immutable`) |
-| `POST /api/rooms` | Create / allocate live jam room | Optional seed `MxrScene` → `201 { roomId: "ABCD-1234", wsUrl: "wss://.../api/rooms/ABCD-1234/ws" }` |
-| `GET /api/rooms/:roomId/ws` | Upgrade to `RoomCoordinatorDO` WebSocket | Multiplexes `0x00` Yjs sync (`y-protocols/sync`), `0x01` Yjs awareness, `0x10` WebRTC SDP/ICE JSON, `0x20` binary fast-lane fallback. |
+| `POST /api/rooms` (planned) | Create / allocate live jam room | Optional seed `MxrScene` → `201 { roomId: "ABCD-1234", wsUrl: "wss://.../api/rooms/ABCD-1234/ws" }` |
+| `GET /api/rooms/:roomId/ws` (planned) | Upgrade to `RoomCoordinatorDO` WebSocket | Multiplexes `0x00` Yjs sync (`y-protocols/sync`), `0x01` Yjs awareness, `0x10` WebRTC SDP/ICE JSON, `0x20` binary fast-lane fallback. |
 
-### `wrangler.jsonc` Blueprint
-```jsonc
-{
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "modularxr-edge-sync",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-03-01",
-  "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "RoomCoordinatorDO" }]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RoomCoordinatorDO"] }],
-  "r2_buckets": [{ "binding": "MXR_BUCKET", "bucket_name": "modularxr-scenes" }]
-}
+### Turnstile for Short-Link Uploads
+
+- Load the Managed widget only when a `#s=` upload is needed. Set `appearance: 'interaction-only'` so the widget appears when Cloudflare requires a checkbox. Creating `#mxr=` links and opening either type of share link require no challenge.
+- Use the `share_scene` action and submit a fresh token with each upload attempt. The Worker verifies the token through Siteverify, checks the action and expected web hostname, and rejects the upload before any R2 call if verification fails or the secret is missing. Allow `X-Turnstile-Token` in CORS preflight for the web app origin.
+- Use Cloudflare's [Turnstile test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally. Before enabling public uploads, verify the widget on the GitHub Pages build with cross-origin isolation active.
+
+### Scene Storage Limits
+
+Keep the Standard R2 bucket private and dedicate it to this Worker. The Wrangler configuration bounds Worker traffic to 5 GB of reserved scene bytes, 1 million R2 reads per UTC calendar month, and 100,000 writes per UTC calendar month. It also rate-limits uploads and downloads per IP. These limits cover this Worker's R2 calls. Cloudflare Billing measures usage for the whole account.
+
+`SceneStorage` reserves capacity and charges operations in SQLite before calling R2. A confirmed duplicate reuses its short ID. An interrupted write keeps its reservation, and retrying the same body reuses it and attempts a conditional put. Keep the bucket and Durable Object index together when migrating data.
+
+### Local Deployment Settings
+
+Copy the templates from the repository root and fill in the local values.
+
+```sh
+cp -n .env.cloudflare.example .env.cloudflare.local
+cp -n apps/web/.env.example apps/web/.env.local
 ```
+
+- `.env.cloudflare.local` holds `CLOUDFLARE_ACCOUNT_ID` and, for token-based deployment, `CLOUDFLARE_API_TOKEN`. Leave the token commented out when using an existing `wrangler login` session. Before running Wrangler in the deployment shell, export the file with `set -a`, `. ./.env.cloudflare.local`, and `set +a`.
+- `apps/web/.env.local` holds `VITE_EDGE_SYNC_URL`. The production Worker origin is `https://modularxr-edge-sync.appsoul.workers.dev`. The production GitHub Pages build uses that origin by default. Set the public Vite variable to override it for other deployments.
+- In the Cloudflare dashboard, create a Turnstile widget in Managed mode and allow the web hostname `acidsound.github.io`. The GitHub Pages build includes the public production site key. Set `VITE_TURNSTILE_SITE_KEY` to override it. Store its secret key as `TURNSTILE_SECRET_KEY` in the Worker with `wrangler secret put TURNSTILE_SECRET_KEY` after the Worker exists.
+- The Worker accesses R2 through the `MXR_BUCKET` binding in its Wrangler configuration. Set `bucket_name` there if the bucket differs from `modularxr-scenes`. The binding uses no separate R2 access keys.
 
 ---
 
@@ -188,5 +199,5 @@ Sent over WebRTC DataChannel `label: "mxr-fast"` (`ordered: false, maxRetransmit
    - Round-trip encode/decode all 5 binary opcodes (`CLOCK_PING/PONG`, `LIVE_PARAM`, `AVATAR_POSE`, `GHOST_CABLE`).
    - Verify `clockPll` converges phase error `< 0.002` beats within 120 simulated frames without exceeding `±0.15%` BPM slew.
    - Verify `#mxr=` Deflate + Base64URL round-trips `createDefaultStudioStageScene()`.
-3. **Scaffold `apps/edge-sync`**: Implement `RoomCoordinatorDO` (SQLite persistence of merged `Y.encodeStateAsUpdate(doc)` every 5s / on last peer disconnect) + `sceneStorage.ts` R2 handlers.
-4. **Un-reserve `SHARE STAGE` in `StageSystemMenu3D.ts`**: Remove `reserved: true` on `id: 'share'` (`StageSystemMenu3D.ts` line 108), copy/open share URL or join/host room code via `VirtualKeyboard3D` in VR!
+3. **Extend `apps/edge-sync` for live rooms**: Implement `RoomCoordinatorDO` (SQLite persistence of merged `Y.encodeStateAsUpdate(doc)` every 5s / on last peer disconnect).
+4. **Extend `SHARE STAGE` for room codes**: Add join and host actions, including `VirtualKeyboard3D` in VR. The desktop and mobile menu already supports copying scene links.

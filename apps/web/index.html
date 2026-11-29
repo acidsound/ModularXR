@@ -141,6 +141,20 @@ process = *(drive) : ma.tanh : fi.lowpass(2, tone);</textarea>
       <textarea id="mxr-textarea" spellcheck="false"></textarea>
     </aside>
 
+    <aside id="share-drawer" class="drawer hidden" role="dialog" aria-labelledby="share-title">
+      <div class="drawer-hdr">
+        <span id="share-title">SHARE STAGE</span>
+        <button id="share-close" class="btn" type="button">CLOSE</button>
+      </div>
+      <div id="share-challenge"></div>
+      <input id="share-url" aria-label="Share link" type="url" readonly hidden>
+      <div class="sdk-actions">
+        <button id="share-copy" class="btn btn-primary" type="button" disabled>COPY LINK</button>
+        <button id="share-export" class="btn" type="button">EXPORT .MXR</button>
+      </div>
+      <div id="share-status" class="status-line" role="status"></div>
+    </aside>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

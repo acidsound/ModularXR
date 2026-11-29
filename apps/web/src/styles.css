@@ -295,3 +295,13 @@ textarea {
 .mono {
   font-variant-numeric: tabular-nums;
 }
+
+#share-url {
+  width: 100%;
+  padding: 8px;
+  font: inherit;
+}
+
+#share-status {
+  overflow-wrap: anywhere;
+}

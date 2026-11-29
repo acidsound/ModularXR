@@ -2,6 +2,7 @@ export * from './palette.js';
 export * from './skins.js';
 export * from './catalog.js';
 export * from './defaultScene.js';
+export * from './sharedScene.js';
 
 import type { StageSkinId } from './skins.js';
 

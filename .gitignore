@@ -7,3 +7,10 @@ packages/dsp-core/dist/
 .DS_Store
 .vite/
 coverage/
+.env
+.env.*
+!.env.example
+!.env.*.example
+.dev.vars
+.dev.vars.*
+.wrangler/

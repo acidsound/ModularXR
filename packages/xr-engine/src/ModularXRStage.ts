@@ -84,6 +84,7 @@ export interface StageCallbacks {
   onRequestToggleAudio?: () => Promise<boolean> | boolean;
   onRequestOpenSdkDrawer?: () => void;
   onRequestOpenMxrDrawer?: () => void;
+  onRequestShareScene?: (scene: MxrScene) => void;
   onRequestPanic?: (scene: MxrScene) => void;
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   onSelectionChange?: (selected: SelectedStageEntity | null) => void;
@@ -1656,9 +1657,11 @@ export class ModularXRStage {
       this.history.clear();
       this.notifyHistory();
     }
+    const skinId = mxrScene.stageSkinId ?? this.activeSkinId;
+    this.builder.setSkinId(skinId);
     this.rebuildStageControls(mxrScene);
     this.cables3D.syncCables(mxrScene.cables, this.builder.jackMap, true);
-    this.setStageSkin(mxrScene.stageSkinId ?? this.activeSkinId);
+    this.setStageSkin(skinId, false);
     this.syncControlsFromScene();
     this.syncTargetRackUI();
   }
@@ -1813,14 +1816,14 @@ export class ModularXRStage {
     }
   }
 
-  setStageSkin(skinId: StageSkinId): void {
+  setStageSkin(skinId: StageSkinId, remapColors = true): void {
     const prevSkin = getStageSkin(this.activeSkinId);
     const skin = getStageSkin(skinId);
     this.activeSkinId = skin.id;
     if (this.currentScene) {
       this.currentScene.stageSkinId = skin.id;
       this.builder.setSkinId(skin.id);
-      if (prevSkin.id !== skin.id) {
+      if (remapColors && prevSkin.id !== skin.id) {
         const remapColor = (hex: string): string => {
           const idx = prevSkin.palette5.findIndex((p) => p.hex.toLowerCase() === hex.toLowerCase());
           return idx >= 0 ? skin.palette5[idx]!.hex : hex;
@@ -2243,7 +2246,12 @@ export class ModularXRStage {
             this.callbacks.onRequestOpenMxrDrawer?.();
             break;
           case 'share_stage':
-            this.callbacks.onStatusReadout?.('SHARE STAGE: RESERVED FOR PHASE 4');
+            if (this.renderer.xr.isPresenting) {
+              this.callbacks.onStatusReadout?.('EXIT XR TO SHARE A LINK');
+            } else if (this.currentScene) {
+              this.systemMenu3D.close();
+              this.callbacks.onRequestShareScene?.(this.currentScene);
+            }
             break;
           case 'broadcast_stage':
             this.callbacks.onStatusReadout?.('BROADCAST DIRECTOR: RESERVED FOR PHASE 4');

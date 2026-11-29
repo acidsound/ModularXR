@@ -105,7 +105,7 @@ function buildMainItems(
     },
     { id: 'sdk', action: 'open_sdk', label: 'SDK / FAUST', badge: '.WASM / .DSP', accent: '#FFA502' },
     { id: 'mxr', action: 'open_mxr', label: '.MXR JSON', badge: 'IMPORT / EXPORT', accent: '#E2E8F0' },
-    { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'PHASE 4', accent: '#64748B', reserved: true },
+    { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'LINK', accent: '#00C8FF' },
     { id: 'broadcast', action: 'broadcast_stage', label: 'BROADCAST DIRECTOR', badge: 'PHASE 4', accent: '#64748B', reserved: true },
     { id: 'close', action: 'close', label: 'CLOSE', accent: '#475569' }
   ];

@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "modularxr-edge-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "WEB_SCENE_URL": "https://acidsound.github.io/ModularXR/",
+    "SCENE_STORAGE_BYTES": "5000000000",
+    "SCENE_MONTHLY_READS": "1000000",
+    "SCENE_MONTHLY_WRITES": "100000"
+  },
+  "r2_buckets": [{ "binding": "MXR_BUCKET", "bucket_name": "modularxr-scenes" }],
+  "durable_objects": {
+    "bindings": [{ "name": "SCENE_STORAGE", "class_name": "SceneStorage" }]
+  },
+  "migrations": [{ "tag": "scenes-v1", "new_sqlite_classes": ["SceneStorage"] }],
+  "ratelimits": [
+    { "name": "SCENE_UPLOAD_RATE", "namespace_id": "942001", "simple": { "limit": 6, "period": 60 } },
+    { "name": "SCENE_READ_RATE", "namespace_id": "942002", "simple": { "limit": 60, "period": 60 } }
+  ]
+}

@@ -42,6 +42,114 @@ export function evalCableCurveC2(
   return out.set(x, y, z);
 }
 
+const tmpSweepPt = new THREE.Vector3();
+const tmpSweepNextPt = new THREE.Vector3();
+const tmpSweepTangent = new THREE.Vector3();
+const tmpSweepNormal = new THREE.Vector3();
+const tmpSweepBinormal = new THREE.Vector3();
+const SWEEP_UP_REF = new THREE.Vector3(0, 1, 0);
+const SWEEP_ALT_REF = new THREE.Vector3(1, 0, 0);
+
+function writeSweptTubeBuffers(
+  positions: Float32Array,
+  normals: Float32Array,
+  tangents: Float32Array,
+  uvs: Float32Array | null,
+  p0: THREE.Vector3,
+  n0: THREE.Vector3,
+  p1: THREE.Vector3,
+  n1: THREE.Vector3,
+  sag: number,
+  radius: number,
+  lenSegs: number,
+  radSegs: number
+): void {
+  let vi = 0;
+  let uvi = 0;
+  for (let i = 0; i <= lenSegs; i++) {
+    const u = i / lenSegs;
+    evalCableCurveC2(p0, n0, p1, n1, sag, u, tmpSweepPt);
+    evalCableCurveC2(p0, n0, p1, n1, sag, Math.min(1, u + 0.005), tmpSweepNextPt);
+
+    if (i === 0) {
+      tmpSweepTangent.copy(n0).normalize();
+    } else if (i === lenSegs) {
+      tmpSweepTangent.copy(n1).multiplyScalar(-1).normalize();
+    } else {
+      tmpSweepTangent.subVectors(tmpSweepNextPt, tmpSweepPt).normalize();
+    }
+
+    const ref = Math.abs(tmpSweepTangent.dot(SWEEP_UP_REF)) > 0.9 ? SWEEP_ALT_REF : SWEEP_UP_REF;
+    tmpSweepBinormal.crossVectors(tmpSweepTangent, ref).normalize();
+    tmpSweepNormal.crossVectors(tmpSweepBinormal, tmpSweepTangent).normalize();
+
+    for (let j = 0; j <= radSegs; j++) {
+      const v = j / radSegs;
+      const ang = v * Math.PI * 2;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+
+      const nx = tmpSweepNormal.x * ca + tmpSweepBinormal.x * sa;
+      const ny = tmpSweepNormal.y * ca + tmpSweepBinormal.y * sa;
+      const nz = tmpSweepNormal.z * ca + tmpSweepBinormal.z * sa;
+
+      positions[vi] = tmpSweepPt.x + nx * radius;
+      positions[vi + 1] = tmpSweepPt.y + ny * radius;
+      positions[vi + 2] = tmpSweepPt.z + nz * radius;
+
+      normals[vi] = nx;
+      normals[vi + 1] = ny;
+      normals[vi + 2] = nz;
+      tangents[vi] = tmpSweepTangent.x;
+      tangents[vi + 1] = tmpSweepTangent.y;
+      tangents[vi + 2] = tmpSweepTangent.z;
+      vi += 3;
+
+      if (uvs) {
+        uvs[uvi] = u;
+        uvs[uvi + 1] = v;
+        uvi += 2;
+      }
+    }
+  }
+}
+
+export function updateSweptTubeGeometryInPlace(
+  geom: THREE.BufferGeometry,
+  p0: THREE.Vector3,
+  n0: THREE.Vector3,
+  p1: THREE.Vector3,
+  n1: THREE.Vector3,
+  sag = 0.075,
+  radius = DEFAULT_CABLE_RADIUS_M,
+  lenSegs = 40,
+  radSegs = 14
+): void {
+  const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
+  const normAttr = geom.getAttribute('normal') as THREE.BufferAttribute;
+  const tanAttr = geom.getAttribute('aTangent') as THREE.BufferAttribute;
+  writeSweptTubeBuffers(
+    posAttr.array as Float32Array,
+    normAttr.array as Float32Array,
+    tanAttr.array as Float32Array,
+    null,
+    p0,
+    n0,
+    p1,
+    n1,
+    sag,
+    radius,
+    lenSegs,
+    radSegs
+  );
+  posAttr.needsUpdate = true;
+  normAttr.needsUpdate = true;
+  tanAttr.needsUpdate = true;
+  if (geom.boundingSphere) {
+    geom.computeBoundingSphere();
+  }
+}
+
 export function buildSweptTubeGeometry(
   p0: THREE.Vector3,
   n0: THREE.Vector3,
@@ -59,60 +167,7 @@ export function buildSweptTubeGeometry(
   const uvs = new Float32Array(vertCount * 2);
   const indices: number[] = [];
 
-  const pt = new THREE.Vector3();
-  const nextPt = new THREE.Vector3();
-  const tangent = new THREE.Vector3();
-  const normal = new THREE.Vector3();
-  const binormal = new THREE.Vector3();
-  const upRef = new THREE.Vector3(0, 1, 0);
-  const altRef = new THREE.Vector3(1, 0, 0);
-
-  let vi = 0;
-  let uvi = 0;
-  for (let i = 0; i <= lenSegs; i++) {
-    const u = i / lenSegs;
-    evalCableCurveC2(p0, n0, p1, n1, sag, u, pt);
-    evalCableCurveC2(p0, n0, p1, n1, sag, Math.min(1, u + 0.005), nextPt);
-
-    if (i === 0) {
-      tangent.copy(n0).normalize();
-    } else if (i === lenSegs) {
-      tangent.copy(n1).multiplyScalar(-1).normalize();
-    } else {
-      tangent.subVectors(nextPt, pt).normalize();
-    }
-
-    const ref = Math.abs(tangent.dot(upRef)) > 0.9 ? altRef : upRef;
-    binormal.crossVectors(tangent, ref).normalize();
-    normal.crossVectors(binormal, tangent).normalize();
-
-    for (let j = 0; j <= radSegs; j++) {
-      const v = j / radSegs;
-      const ang = v * Math.PI * 2;
-      const ca = Math.cos(ang);
-      const sa = Math.sin(ang);
-
-      const nx = normal.x * ca + binormal.x * sa;
-      const ny = normal.y * ca + binormal.y * sa;
-      const nz = normal.z * ca + binormal.z * sa;
-
-      positions[vi] = pt.x + nx * radius;
-      positions[vi + 1] = pt.y + ny * radius;
-      positions[vi + 2] = pt.z + nz * radius;
-
-      normals[vi] = nx;
-      normals[vi + 1] = ny;
-      normals[vi + 2] = nz;
-      tangents[vi] = tangent.x;
-      tangents[vi + 1] = tangent.y;
-      tangents[vi + 2] = tangent.z;
-      vi += 3;
-
-      uvs[uvi] = u;
-      uvs[uvi + 1] = v;
-      uvi += 2;
-    }
-  }
+  writeSweptTubeBuffers(positions, normals, tangents, uvs, p0, n0, p1, n1, sag, radius, lenSegs, radSegs);
 
   for (let i = 0; i < lenSegs; i++) {
     for (let j = 0; j < radSegs; j++) {
@@ -180,6 +235,9 @@ export class CableSystem3D {
   private readonly tmpN0 = new THREE.Vector3();
   private readonly tmpP1 = new THREE.Vector3();
   private readonly tmpN1 = new THREE.Vector3();
+  private readonly tmpGhostPStart = new THREE.Vector3();
+  private readonly tmpGhostNStart = new THREE.Vector3();
+  private readonly tmpGhostNEnd = new THREE.Vector3();
   private readonly qAlign = new THREE.Quaternion();
   private readonly zAxis = new THREE.Vector3(0, 0, 1);
 
@@ -440,8 +498,7 @@ export class CableSystem3D {
           const throat0 = this.orientPlugToJack(existing.plugA, this.tmpP0, this.tmpN0);
           const throat1 = this.orientPlugToJack(existing.plugB, this.tmpP1, this.tmpN1);
           const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
-          existing.tubeMesh.geometry.dispose();
-          existing.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
+          updateSweptTubeGeometryInPlace(existing.tubeMesh.geometry, throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
         }
       }
     }
@@ -458,8 +515,7 @@ export class CableSystem3D {
       const throat0 = this.orientPlugToJack(item.plugA, this.tmpP0, this.tmpN0);
       const throat1 = this.orientPlugToJack(item.plugB, this.tmpP1, this.tmpN1);
       const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
-      item.tubeMesh.geometry.dispose();
-      item.tubeMesh.geometry = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
+      updateSweptTubeGeometryInPlace(item.tubeMesh.geometry, throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
     }
   }
 
@@ -474,10 +530,17 @@ export class CableSystem3D {
       if (this.ghostMesh) this.ghostMesh.visible = false;
       return;
     }
-    const nEnd = endNorm ? endNorm.clone().normalize() : startNorm.clone().normalize();
-    const pStart = startPos.clone().addScaledVector(startNorm.clone().normalize(), 0.014);
-    const geom = buildSweptTubeGeometry(pStart, startNorm, endPos, nEnd, 0.035, DEFAULT_CABLE_RADIUS_M, 24, 10);
+    this.tmpGhostNStart.copy(startNorm).normalize();
+    if (endNorm) {
+      this.tmpGhostNEnd.copy(endNorm).normalize();
+    } else {
+      this.tmpGhostNEnd.copy(this.tmpGhostNStart);
+    }
+    this.tmpGhostPStart.copy(startPos).addScaledVector(this.tmpGhostNStart, 0.014);
+    const radius = this.activeSkin.cable.radiusM;
+
     if (!this.ghostMesh) {
+      const geom = buildSweptTubeGeometry(this.tmpGhostPStart, this.tmpGhostNStart, endPos, this.tmpGhostNEnd, 0.035, radius, 24, 10);
       const mat = createContainedCoreCableMaterial(
         colorHex,
         0.92,
@@ -487,10 +550,20 @@ export class CableSystem3D {
         0.85
       );
       this.ghostMesh = new THREE.Mesh(geom, mat);
+      this.ghostMesh.frustumCulled = false;
       this.group.add(this.ghostMesh);
     } else {
-      this.ghostMesh.geometry.dispose();
-      this.ghostMesh.geometry = geom;
+      updateSweptTubeGeometryInPlace(
+        this.ghostMesh.geometry,
+        this.tmpGhostPStart,
+        this.tmpGhostNStart,
+        endPos,
+        this.tmpGhostNEnd,
+        0.035,
+        radius,
+        24,
+        10
+      );
       (this.ghostMesh.material as THREE.ShaderMaterial).uniforms.uColor!.value.set(colorHex);
       this.ghostMesh.visible = true;
     }

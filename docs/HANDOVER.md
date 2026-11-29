@@ -2,7 +2,11 @@
 
 > **Purpose**: Single-source onboarding & continuity document so a new agent session or developer can immediately understand the codebase, locked rules, current feature set, build/test/deploy workflow, and next priorities without re-discovering context.
 >
-> **Companion Context**: Always read `.agent/PROJECT_CONTEXT.md` first at the start of any session.
+> **Companion Docs**:
+> - [PROJECT_CONTEXT.md](file:///.agent/PROJECT_CONTEXT.md) — Locked architecture, visual & portability rules (always read first)
+> - [SPEC_MXR_FORMAT.md](file:///docs/SPEC_MXR_FORMAT.md) — `.mxr` v1.0.0 JSON & `.mxrb` bundle format specification
+> - [DESIGN_MULTIPLAYER_EDGE_SYNC.md](file:///docs/DESIGN_MULTIPLAYER_EDGE_SYNC.md) — `packages/net-sync` & `apps/edge-sync` (Cloudflare Workers + DO + R2 + Yjs + WebRTC PLL/IK) blueprint
+> - [DESIGN_DESKTOP_COMPANION.md](file:///docs/DESIGN_DESKTOP_COMPANION.md) — `apps/desktop-director` (Electron OBS Clean-Feed Director + UDP TouchOSC + Ableton Link + MIDI Bridge) blueprint
 
 ---
 
@@ -92,9 +96,9 @@ ModularXR/
   - Compact 1-row top icon bar (`▶`, `XR`, `↶`, `↷`, `☰`, `⚡`, `⊞`, `✥`, `🔒`) and 1-row bottom bar (`◀`, `▲`, `▼`, `▶`, status readout).
   - Mobile (`max-width: 768px` / `pointer: coarse`): `⊞` opens a centered Hardware Palette modal; two-finger touch performs pure pinch zoom.
   - Desktop drag + locomotion (`WASD`/Arrows/`E`/`Q`/`Space`/`C`/wheel) moves held modules/racks smoothly while keeping `FocusAndValueHUD3D` attached.
-- **Quest WebXR (VR & MR)**:
+- **Quest WebXR (VR & MR) & Stage Environment Switching**:
   - `AudioContext` is created/resumed synchronously at start of `ModularAudioHost.start()` before WASM fetch; 3D modal menus (`StageSystemMenu3D`, `ObjectContextMenu3D`) trigger on WebXR `'select'` (valid user activation for audio & VR↔MR session switching).
-  - Live VR ↔ MR (`immersive-ar` passthrough, `alpha: true`, clearAlpha 0, hidden floor grid) switching inside `StageSystemMenu3D`.
+  - Live `XR MODE: VR` (opaque studio backdrop with skin-driven background, fog, floor shader/grid, and 3-point neon/studio lighting) ↔ `XR MODE: MR` (`immersive-ar` passthrough, `alpha: true`, clearAlpha 0, hidden floor grid) switching inside `StageSystemMenu3D`.
   - `local-floor` spawn aligned at `rigGroup.position.set(0, 0, 0.18)` (~arm's reach in front of both racks & speakers).
   - Right controller thumbstick click toggles Paint mode; Left/Right cycles the 5-color swatch.
 - **Rack-Focused Single-Click Auto-Mount**:
@@ -102,7 +106,7 @@ ModularXR/
 
 ### C. Performance Optimizations
 - Pre-cached `stepPadHitMeshes`, `controlHitMeshes`, `jackHitMeshes` (zero `.map()` allocations per frame) + 28ms desktop hover raycast throttle.
-- In-place `BufferGeometry` updates for dial LED arcs (`updateFlatArcGeometryInPlace`) — zero `dispose()`/reallocation during knob turns.
+- In-place `BufferGeometry` updates for **both** dial LED arcs (`updateFlatArcGeometryInPlace`) **and** C2 swept patch cables / live ghost cables (`updateSweptTubeGeometryInPlace` in `CableSystem3D.ts`) — zero `dispose()` or `Float32Array`/`Vector3` reallocation during knob turns, cable patching, or rack/module dragging.
 - Dirty-checked sequencer step pads (64 pads) & VU ladders (24 segments), cached `FocusAndValueHUD3D` bounds, zero per-frame `Vector3` allocations in `tick()`, conditional `material.needsUpdate`, and `setPixelRatio(Math.min(dpr, 1.5))`.
 
 ### D. Sharing & Discovery
@@ -136,10 +140,11 @@ git push origin main
 
 ---
 
-## 6. Deferred / Recommended Next Steps
+## 6. Next Implementation Priorities (Specs Ready)
 
-1. **VR Background / Environment Selector** (documented as deferred in `.agent/PROJECT_CONTEXT.md`): When `XR MODE: VR` is active in `StageSystemMenu3D`, let performers choose curated 3D studio/stage environments.
-2. **Ghost Cable In-Place Buffer Update**: `CableSystem3D.updateGhostCable()` can be upgraded to update its `BufferGeometry` buffers in-place (matching `updateFlatArcGeometryInPlace`) for zero allocation while dragging new cables.
-3. **Multiplayer & Edge Sync (`packages/net-sync`, `apps/edge-sync`)**: Yjs CRDT patch sync + WebRTC DataChannel clock/avatar IK + `.mxr` URL sharing.
-4. **Electron Desktop Companion (`apps/desktop-director`)**: Native UDP TouchOSC, Ableton Link, hardware MIDI, and OBS 3rd-person Broadcast Director camera.
-5. **Quest 3 Native (Android NDK / OpenXR)**: Compile `packages/dsp-core` for `android-arm64-v8a` with Oboe/AAudio and embedded WAMR `.wasm` plugin runtime.
+1. **Multiplayer & Edge Sync (`packages/net-sync` + `apps/edge-sync`)** — Full implementation blueprint ready in [DESIGN_MULTIPLAYER_EDGE_SYNC.md](file:///docs/DESIGN_MULTIPLAYER_EDGE_SYNC.md) & [SPEC_MXR_FORMAT.md](file:///docs/SPEC_MXR_FORMAT.md):
+   - Yjs CRDT scene binding (`cables` keyed by `"${toNode}.${toPort}"`), WebRTC DataChannel fast-lane (`LIVE_PARAM`, `CLOCK_PING/PONG` BPM-slew PLL, 1-Euro filtered 6DoF `AVATAR_POSE`), `#mxr=` Deflate URL hash + Cloudflare Workers/Durable Objects/R2 storage, and un-reserving `SHARE STAGE` in `StageSystemMenu3D`.
+2. **Electron Desktop Companion (`apps/desktop-director`)** — Full implementation blueprint ready in [DESIGN_DESKTOP_COMPANION.md](file:///docs/DESIGN_DESKTOP_COMPANION.md):
+   - Dual-window Director Control Deck + borderless 1080p60/1440p60 OBS Clean-Feed (`DirectorCameraRig`), `utilityProcess` local/LAN bridge (`ws://0.0.0.0:9420` supporting both Desktop and Quest 3 Wi-Fi pairing), zero-dependency UDP OSC 1.0 (TouchOSC), Ableton Link PLL, Native MIDI/DC-coupled audio I/O, and un-reserving `BROADCAST DIRECTOR`.
+3. **Quest 3 Native (Android NDK / OpenXR)**:
+   - Compile `packages/dsp-core` for `android-arm64-v8a` with Oboe/AAudio and embedded WAMR `.wasm` plugin runtime.

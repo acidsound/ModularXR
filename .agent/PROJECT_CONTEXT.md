@@ -40,8 +40,8 @@
 - **Zero-G Space Locomotion (Vertical Ascent/Descent & 3D EVA Glide)**:
   - Because `1.75x` ergonomic XR racks and multi-tier synth towers span several meters vertically, performers navigate 3D space via **damped inertial Zero-G thrusters** (smooth ease-in/ease-out vertical ascent/descent and planar drift, plus *Lone Echo*-style one-handed `World-Grab` rail/air climbing) while keeping **horizon roll/pitch locked to World `+Y`** to prevent motion sickness.
   - Desktop: `WASD` + `E`/`Space` (Ascend) and `Q`/`C` (Descend) inertial flight; XR: thumbstick vertical thrust + grip pull-climb, paired with subtle ambient spatial dust motes and micro-haptic velocity feedback so vertical flight feels tactile and expressive.
-- **Planned XR Stage System Additions (Deferred)**:
-  - **VR Background / Environment Selector**: When `XR MODE: VR` is selected in `StageSystemMenu3D`, allow choosing from curated 3D studio/stage environments (deferred; planned only, not yet implemented).
+- **XR Stage Mode & Environment Backdrop Switching**:
+  - Performers switch live between `XR MODE: VR` (opaque studio environment with skin-coupled stage background, exponential fog, floor grid / neon shader floor, and 3-point stage lighting) and `XR MODE: MR` (`immersive-ar` camera passthrough with alpha-cleared background and hidden floor) directly inside `StageSystemMenu3D`.
 - **Stage Skin Contract Rules (Extensible Component Rules)**:
   - All 3D hardware panels, chassis, knobs, faders, and speakers must bind exclusively to `SharedKitMaterials` semantic roles (`chassisDark`, `satinSilverPanel`, `matteBlackPanel`, `stainlessMachined`, `darkShaft`, `knurledBody`, `speakerCabinet`, `speakerCone`) rather than hardcoding surface colors/roughness.
   - Accent colors and cable shaders must derive from `StageSkinTokens` (`palette5`, `cable.radiusM`, `cable.sheathTint`, `cable.sheathOpacity`, `cable.coreGlow`), and every module/control must implement `setColor(hex)`.

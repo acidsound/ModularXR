@@ -15,7 +15,7 @@ import {
   type MxrModuleNode
 } from '@modularxr/scene-schema';
 import { KIT_FILES } from '../src/assets/KitAssetLoader.js';
-import { buildSweptTubeGeometry, evalCableCurveC2 } from '../src/cables/CableSystem3D.js';
+import { buildSweptTubeGeometry, evalCableCurveC2, updateSweptTubeGeometryInPlace } from '../src/cables/CableSystem3D.js';
 import { CONTAINED_CABLE_FS } from '../src/shaders/materials.js';
 import { UndoRedoManager } from '../src/history/UndoRedoManager.js';
 import { ZeroGLocomotion } from '../src/locomotion/ZeroGLocomotion.js';
@@ -476,5 +476,20 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     expect(getStageSkin('neon_preview').cable.sheathOpacity).toBeCloseTo(0.58, 2);
     expect(getStageSkin('neon_preview').cable.coreGlow).toBeCloseTo(0.88, 2);
     expect(CONTAINED_CABLE_FS).toContain('uActivity');
+
+    // Verify in-place swept tube buffer update mutates vertices without reallocating BufferAttribute arrays
+    const p0 = new THREE.Vector3(0, 1.2, 0);
+    const n0 = new THREE.Vector3(0, 0, 1);
+    const p1 = new THREE.Vector3(0.25, 1.2, 0);
+    const n1 = new THREE.Vector3(0, 0, 1);
+    const tubeGeom = buildSweptTubeGeometry(p0, n0, p1, n1, 0.04, 0.006, 24, 10);
+    const origPosArray = (tubeGeom.getAttribute('position') as THREE.BufferAttribute).array;
+    const p1Moved = new THREE.Vector3(0.42, 1.35, 0.12);
+    updateSweptTubeGeometryInPlace(tubeGeom, p0, n0, p1Moved, n1, 0.05, 0.0072, 24, 10);
+    const afterPosArray = (tubeGeom.getAttribute('position') as THREE.BufferAttribute).array;
+    expect(afterPosArray).toBe(origPosArray);
+    const freshGeom = buildSweptTubeGeometry(p0, n0, p1Moved, n1, 0.05, 0.0072, 24, 10);
+    const freshPosArray = (freshGeom.getAttribute('position') as THREE.BufferAttribute).array;
+    expect(Array.from(afterPosArray.slice(0, 18))).toEqual(Array.from(freshPosArray.slice(0, 18)));
   });
 });

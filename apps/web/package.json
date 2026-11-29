@@ -7,7 +7,8 @@
     "@modularxr/audio-host": "workspace:*",
     "@modularxr/plugin-sdk": "workspace:*",
     "@modularxr/scene-schema": "workspace:*",
-    "@modularxr/xr-engine": "workspace:*"
+    "@modularxr/xr-engine": "workspace:*",
+    "@modularxr/net-sync": "workspace:*"
   },
   "scripts": {
     "dev": "vite",

@@ -58,8 +58,8 @@ function loadTurnstile(): Promise<Turnstile> {
   return turnstileScript;
 }
 
-async function getTurnstileToken(container: HTMLElement, signal: AbortSignal): Promise<string> {
-  if (!siteKey) throw new Error('Short links are unavailable. Export the .mxr scene instead.');
+export async function getTurnstileToken(container: HTMLElement, signal: AbortSignal, action: string): Promise<string> {
+  if (!siteKey) throw new Error('Verification is unavailable.');
   const widget = await loadTurnstile();
   signal.throwIfAborted();
   let widgetId: string | undefined;
@@ -71,7 +71,7 @@ async function getTurnstileToken(container: HTMLElement, signal: AbortSignal): P
       signal.addEventListener('abort', cancel, { once: true });
       widgetId = widget.render(container, {
         sitekey: siteKey,
-        action: TURNSTILE_SCENE_ACTION,
+        action,
         appearance: 'interaction-only',
         callback: resolve,
         'error-callback': fail,
@@ -85,7 +85,7 @@ async function getTurnstileToken(container: HTMLElement, signal: AbortSignal): P
   }
 }
 
-function apiUrl(path: string): URL {
+export function apiUrl(path: string): URL {
   if (!apiOrigin) throw new Error('Short links are unavailable. Export the .mxr scene instead.');
   return new URL(path, apiOrigin);
 }
@@ -121,7 +121,7 @@ export async function createSceneLink(scene: MxrScene, challenge: HTMLElement, s
   }
 
   const endpoint = apiUrl('/api/scenes');
-  const token = await getTurnstileToken(challenge, AbortSignal.any([signal, AbortSignal.timeout(90000)]));
+  const token = await getTurnstileToken(challenge, AbortSignal.any([signal, AbortSignal.timeout(90000)]), TURNSTILE_SCENE_ACTION);
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Turnstile-Token': token },

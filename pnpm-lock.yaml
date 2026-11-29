@@ -17,6 +17,9 @@ importers:
 
   apps/edge-sync:
     dependencies:
+      '@modularxr/net-sync':
+        specifier: workspace:*
+        version: link:../../packages/net-sync
       '@modularxr/scene-schema':
         specifier: workspace:*
         version: link:../../packages/scene-schema
@@ -36,6 +39,9 @@ importers:
       '@modularxr/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
+      '@modularxr/net-sync':
+        specifier: workspace:*
+        version: link:../../packages/net-sync
       '@modularxr/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
@@ -71,6 +77,28 @@ importers:
       '@types/node':
         specifier: ^22.0.0
         version: 22.20.7
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.4
+        version: 3.2.7(@types/node@22.20.7)
+
+  packages/net-sync:
+    dependencies:
+      '@modularxr/scene-schema':
+        specifier: workspace:*
+        version: link:../scene-schema
+      lib0:
+        specifier: ^0.2.0
+        version: 0.2.120
+      y-protocols:
+        specifier: ^1.0.0
+        version: 1.0.7(yjs@13.6.33)
+      yjs:
+        specifier: ^13.6.0
+        version: 13.6.33
+    devDependencies:
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
@@ -1059,12 +1087,20 @@ packages:
   humanize-ms@1.2.1:
     resolution: {integrity: sha512-Fl70vYtsAFb/C06PTS9dZBo7ihau+Tu/DNCk/OyHhea07S+aeMWpFFkUaXRa8fI+ScZbEI8dfSxwY7gxZ9SAVQ==}
 
+  isomorphic.js@0.2.5:
+    resolution: {integrity: sha512-PIeMbHqMt4DnUP3MA/Flc0HElYjMXArsw1qwJZcm9sqR8mq3l8NYizFMty0pWwE/tzIGH3EKK5+jes5mAr85yw==}
+
   js-tokens@9.0.1:
     resolution: {integrity: sha512-mxa9E9ITFOt0ban3j6L5MpjwegGz6lBQmM1IJkWeBZGcMxto50+eWdjC/52xDbS2vy0k7vIMK0Fe2wfL9OQSpQ==}
 
   kleur@4.1.5:
     resolution: {integrity: sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==}
     engines: {node: '>=6'}
+
+  lib0@0.2.120:
+    resolution: {integrity: sha512-/a2eRImR8sZbmMVKe2we1/KukDQkuPyPf8yol6epvCu2PH6hurjcRI3mdGFFAi0uGoRJGyns99JquZgxwW1tQg==}
+    engines: {node: '>=16'}
+    hasBin: true
 
   loupe@3.2.1:
     resolution: {integrity: sha512-CdzqowRJCeLU72bHvWqwRBBlLcMEtIvGrlvef74kMnV2AolS9Y8xUv1I0U/MNAWMhBlKIoyuEgoJ0t/bbwHbLQ==}
@@ -1341,6 +1377,16 @@ packages:
         optional: true
       utf-8-validate:
         optional: true
+
+  y-protocols@1.0.7:
+    resolution: {integrity: sha512-YSVsLoXxO67J6eE/nV4AtFtT3QEotZf5sK5BHxFBXso7VDUT3Tx07IfA6hsu5Q5OmBdMkQVmFZ9QOA7fikWvnw==}
+    engines: {node: '>=16.0.0', npm: '>=8.0.0'}
+    peerDependencies:
+      yjs: ^13.0.0
+
+  yjs@13.6.33:
+    resolution: {integrity: sha512-q/UYvr1gOk4XII+Cu1CW2dINjYqJJFifTzogEaIARznrvX7uOlHsdTEXcnOBMuIsrCGEEKdNxi74kyMLZlKVfw==}
+    engines: {node: '>=16.0.0', npm: '>=8.0.0'}
 
   youch-core@0.3.3:
     resolution: {integrity: sha512-ho7XuGjLaJ2hWHoK8yFnsUGy2Y5uDpqSTq1FkHLK4/oqKtyUU1AFbOOxY4IpC9f0fTLjwYbslUz0Po5BpD1wrA==}
@@ -2065,9 +2111,15 @@ snapshots:
     dependencies:
       ms: 2.1.3
 
+  isomorphic.js@0.2.5: {}
+
   js-tokens@9.0.1: {}
 
   kleur@4.1.5: {}
+
+  lib0@0.2.120:
+    dependencies:
+      isomorphic.js: 0.2.5
 
   loupe@3.2.1: {}
 
@@ -2362,6 +2414,15 @@ snapshots:
       - vitest
 
   ws@8.21.0: {}
+
+  y-protocols@1.0.7(yjs@13.6.33):
+    dependencies:
+      lib0: 0.2.120
+      yjs: 13.6.33
+
+  yjs@13.6.33:
+    dependencies:
+      lib0: 0.2.120
 
   youch-core@0.3.3:
     dependencies:

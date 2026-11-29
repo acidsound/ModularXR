@@ -86,6 +86,7 @@ export interface StageCallbacks {
   onRequestOpenMxrDrawer?: () => void;
   onRequestShareScene?: (scene: MxrScene) => void;
   onRequestPanic?: (scene: MxrScene) => void;
+  onRequestHistoryStep?: (direction: 'undo' | 'redo') => boolean | undefined;
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   onSelectionChange?: (selected: SelectedStageEntity | null) => void;
   onSpatialPoseFrame?: (
@@ -359,6 +360,8 @@ export class ModularXRStage {
   undo(): boolean {
     this.finishXrControlHistory();
     this.cancelActiveCableOp();
+    const override = this.callbacks.onRequestHistoryStep?.('undo');
+    if (override !== undefined) return override;
     const res = this.history.undo();
     if (!res) {
       this.callbacks.onStatusReadout?.('UNDO: NOTHING TO UNDO');
@@ -375,6 +378,8 @@ export class ModularXRStage {
   redo(): boolean {
     this.finishXrControlHistory();
     this.cancelActiveCableOp();
+    const override = this.callbacks.onRequestHistoryStep?.('redo');
+    if (override !== undefined) return override;
     const res = this.history.redo();
     if (!res) {
       this.callbacks.onStatusReadout?.('REDO: NOTHING TO REDO');

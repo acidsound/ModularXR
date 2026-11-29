@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { ROOM_CREATE_ACTION, ROOM_ID } from '@modularxr/net-sync';
 import {
   MAX_SHARED_SCENE_BYTES,
   SHORT_SCENE_ID,
@@ -7,6 +8,9 @@ import {
   parseSharedScene,
   readSharedSceneBytes
 } from '@modularxr/scene-schema';
+import { RoomCoordinator } from './roomCoordinator.js';
+
+export { RoomCoordinator } from './roomCoordinator.js';
 
 interface Env {
   WEB_SCENE_URL: string;
@@ -18,6 +22,10 @@ interface Env {
   SCENE_STORAGE: DurableObjectNamespace<SceneStorage>;
   SCENE_UPLOAD_RATE: RateLimit;
   SCENE_READ_RATE: RateLimit;
+  ROOM_IDLE_MS: string;
+  ROOMS: DurableObjectNamespace<RoomCoordinator>;
+  ROOM_CREATE_RATE: RateLimit;
+  ROOM_JOIN_RATE: RateLimit;
 }
 
 const SCENE_MEDIA_TYPE = 'application/vnd.modularxr.scene+json';
@@ -35,7 +43,7 @@ function cors(response: Response, request: Request, origin: string): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
-async function verifyUpload(request: Request, env: Env, hostname: string): Promise<boolean> {
+async function verifyUpload(request: Request, env: Env, hostname: string, action: string): Promise<boolean> {
   const token = request.headers.get('X-Turnstile-Token');
   if (!token || token.length > 2048 || !env.TURNSTILE_SECRET_KEY) return false;
   const response = await fetch(SITEVERIFY_URL, {
@@ -45,47 +53,76 @@ async function verifyUpload(request: Request, env: Env, hostname: string): Promi
   });
   if (!response.ok) throw new Error('Turnstile service unavailable.');
   const check = await response.json<{ success?: boolean; hostname?: string; action?: string }>();
-  return check.success === true && check.hostname === hostname && check.action === TURNSTILE_SCENE_ACTION;
+  return check.success === true && check.hostname === hostname && check.action === action;
+}
+
+function randomHex(bytes: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function route(request: Request, env: Env, web: URL): Promise<Response> {
   const { pathname } = new URL(request.url);
   const isUpload = pathname === '/api/scenes';
+  const createRoom = pathname === '/api/rooms';
+  const roomId = pathname.startsWith('/api/rooms/') && pathname.endsWith('/ws') ? pathname.slice(11, -3) : '';
+  const joinRoom = ROOM_ID.test(roomId);
   const id = pathname.startsWith('/api/scenes/') ? pathname.slice('/api/scenes/'.length) : '';
   const isRead = SHORT_SCENE_ID.test(id);
-  if (!isUpload && !isRead) return error('Not found.', 404);
+  if (!isUpload && !isRead && !createRoom && !joinRoom) return error('Not found.', 404);
   const origin = request.headers.get('Origin');
   if (origin && origin !== web.origin) return error('Origin not allowed.', 403);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (joinRoom) {
+    if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return error('WebSocket upgrade required.', 426);
+    }
+    if (origin !== web.origin) return error('Origin not allowed.', 403);
+    if (!(await env.ROOM_JOIN_RATE.limit({ key: ip })).success) return error('Too many room joins.', 429);
+    return env.ROOMS.get(env.ROOMS.idFromName(roomId)).fetch(request);
+  }
+  const writes = isUpload || createRoom;
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: {
-      'Access-Control-Allow-Methods': isUpload ? 'POST, OPTIONS' : 'GET, OPTIONS',
+      'Access-Control-Allow-Methods': writes ? 'POST, OPTIONS' : 'GET, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-Turnstile-Token',
       'Access-Control-Max-Age': '600'
     } });
   }
-  if (request.method !== (isUpload ? 'POST' : 'GET')) return error('Method not allowed.', 405);
+  if (request.method !== (writes ? 'POST' : 'GET')) return error('Method not allowed.', 405);
 
-  const limiter = isUpload ? env.SCENE_UPLOAD_RATE : env.SCENE_READ_RATE;
-  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const limiter = createRoom ? env.ROOM_CREATE_RATE : isUpload ? env.SCENE_UPLOAD_RATE : env.SCENE_READ_RATE;
   if (!(await limiter.limit({ key: ip })).success) return error('Too many requests. Try again shortly.', 429);
-  const storage = env.SCENE_STORAGE.get(env.SCENE_STORAGE.idFromName('shared-scenes'));
-  if (isRead) return storage.read(id);
+  if (isRead) return env.SCENE_STORAGE.get(env.SCENE_STORAGE.idFromName('shared-scenes')).read(id);
 
   if (!env.TURNSTILE_SECRET_KEY) return error('Shared scene uploads are unavailable.', 503);
   if (Number(request.headers.get('Content-Length')) > MAX_SHARED_SCENE_BYTES) {
     return error('Scene exceeds the 512 KB sharing limit.', 413);
   }
-  if (!await verifyUpload(request, env, web.hostname)) return error('Verification failed. Try sharing again.', 403);
+  if (!await verifyUpload(request, env, web.hostname, createRoom ? ROOM_CREATE_ACTION : TURNSTILE_SCENE_ACTION)) {
+    return error('Verification failed. Try again.', 403);
+  }
 
   let bytes: Uint8Array;
+  let sceneJson: string;
   try {
     bytes = await readSharedSceneBytes(request.body);
-    parseSharedScene(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes));
+    sceneJson = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    if (!createRoom) parseSharedScene(sceneJson);
+    else sceneJson = JSON.stringify(parseSharedScene(sceneJson));
   } catch (cause) {
     return error(cause instanceof SharedSceneSizeError ? cause.message : 'Invalid or unsupported scene.',
       cause instanceof SharedSceneSizeError ? 413 : 400);
   }
 
+  if (createRoom) {
+    const roomId = randomHex(8);
+    const key = randomHex(16);
+    const room = env.ROOMS.get(env.ROOMS.idFromName(roomId));
+    if (!await room.initialize(key, sceneJson)) return error('Could not create a room. Try again.', 503);
+    web.hash = `room=${roomId}.${key}`;
+    return Response.json({ roomId, url: web.href }, { status: 201, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const storage = env.SCENE_STORAGE.get(env.SCENE_STORAGE.idFromName('shared-scenes'));
   const result = await storage.upload(bytes);
   if (result.status !== 201) return error(result.message, result.status);
   web.hash = `s=${result.id}`;
@@ -96,7 +133,8 @@ export default {
   async fetch(request, env): Promise<Response> {
     const web = new URL(env.WEB_SCENE_URL);
     try {
-      return cors(await route(request, env, web), request, web.origin);
+      const response = await route(request, env, web);
+      return response.status === 101 ? response : cors(response, request, web.origin);
     } catch {
       return cors(error('Shared scene service unavailable. Try again shortly.', 503), request, web.origin);
     }

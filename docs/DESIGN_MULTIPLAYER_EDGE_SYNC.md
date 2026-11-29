@@ -11,7 +11,7 @@
 | Question | Decision | Rationale |
 | :--- | :--- | :--- |
 | **Stream master audio over WebRTC, or synthesize locally on each peer?** | **Deterministic Local WASM Synthesis** on every peer; WebRTC Opus audio tracks are optional and reserved strictly for live mic/hardware inputs. | Streaming compressed Opus synth audio adds 40–90ms latency, destroys Eurorack high-frequency transients, and prevents per-listener HRTF 3D spatialization in WebXR. |
-| **How do two peers patching into the same input jack simultaneously avoid corrupting the graph?** | Key `Y.Map('cables')` by **destination socket `"${toNode}.${toPort}"`**, not by `cable.id`. | Enforces the hardware single-input rule at the CRDT layer: concurrent patches into the same input deterministically converge to one cable via Yjs clientID ordering. |
+| **How do two peers patching into the same input jack simultaneously avoid corrupting the graph?** | Key `Y.Map('cables')` by the encoded destination tuple `[toNode, toPort]`. | Concurrent patches into the same input converge to one complete cable. A tuple keeps IDs containing delimiters distinct. |
 | **Won't 60–90Hz knob dragging bloat the Yjs CRDT document & trigger GC spikes?** | **Two-Tier Transport**: live drag deltas (`60Hz`) travel over an **unreliable/unordered WebRTC DataChannel**; Yjs commits **only once on release** (`pointerup` / `selectend`). | Keeps Yjs document history tiny, matches `UndoRedoManager`'s single-step gesture coalescing, and delivers `< 15ms` peer-to-peer knob response. |
 | **How do local `AudioWorklet` sequencers stay beat-locked without clicks?** | **Cristian Clock Offset + Proportional-Integral BPM Slew PLL** (`±0.15%` max tempo nudge via `CMD_OP_SET_BPM`). | Avoids hard playhead jumps (which double-trigger or skip drum steps) and converges to `< 0.5ms` step alignment within ~1.5 seconds. |
 | **What if corporate/mobile NAT blocks UDP WebRTC DataChannels?** | Automatic **WebSocket Binary Relay Fallback** through the room's Durable Object (`0x20` fast-lane frame prefix), throttled to `20Hz`. | Guarantees 100% connectivity everywhere (Quest Wi-Fi, LTE tethering, strict firewalls) without code changes in `ModularXRStage`. |
@@ -89,15 +89,18 @@ Each multiplayer room maintains a single `Y.Doc`:
 
 | Root Key | Yjs Type | Value Schema & Conflict Semantics |
 | :--- | :--- | :--- |
-| `meta` | `Y.Map<unknown>` | `{ schemaVersion, title, bpm, prngSeed, xrScale, stageSkinId, masterOutputNodeId, masterPortL, masterPortR, clockEpochMs }` |
+| `meta` | `Y.Map<unknown>` | `{ schemaVersion, title, bpm, prngSeed, xrScale, stageSkinId, masterOutput }`. The master output and its ports are stored together. |
 | `racks` | `Y.Map<Y.Map>` | Key = `rack.id` → `{ title, hpWidth, position: [x,y,z], rotation: [rx,ry,rz] }` |
 | `modules` | `Y.Map<Y.Map>` | Key = `mod.id` → `{ typeId, title, panelFinish, accentColor, rackId, slotX, position, rotation, seqSerialNextId, seqParallelSyncId }` |
-| `params` | `Y.Map<number>` | Key = `"${nodeId}.${paramId}"` → normalized `[0..1]`. Committed on gesture release or discrete button/reset click. |
-| `controlColors` | `Y.Map<string>` | Key = `"${nodeId}.${paramId}"` → `"#RRGGBB"` |
-| `seqCells` | `Y.Map<number>` | Key = `"${nodeId}:${row}:${step}"` → `0 \| 1 \| 2` (per-step granularity so two performers can program different steps on the same `MatrixSeq16x4` simultaneously without overwriting rows!). |
-| `cables` | `Y.Map<MxrCable>` | **Key = `"${toNode}.${toPort}"`** → `{ id, fromNode, fromPort, toNode, toPort, polyChannels, color }`. Guarantees <= 1 cable per input port under concurrent edits. |
-| `snapshots` | `Y.Array<Y.Map>` | Fixed 8-slot `Y.Map<number>` corner snapshots. |
-| `faustSources` | `Y.Map<string>` | Key = `typeId` → `dspCode` (auto-compiled via `faustCompiler` when a peer drops a live FAUST module onto the rack). |
+| `params` | `Y.Map<Y.Map<number>>` | Each node has a map of normalized parameters. Commit on gesture release or discrete button/reset click. |
+| `controlColors` | `Y.Map<Y.Map<string>>` | Each node has a map of control IDs to `"#RRGGBB"`. |
+| `seqCells` | `Y.Map<Y.Map<unknown>>` | Each node has row lengths and individual `"row:step"` values so peers can program different steps concurrently. |
+| `cables` | `Y.Map<MxrCable>` | Key = JSON-encoded `[toNode, toPort]` → the complete cable. At most one cable can occupy an input port. |
+| `snapshot:*` | `Y.Map<unknown>` | Eight named slots, each with a separate parameter map. |
+| `macros` | `Y.Map<Y.Map<unknown>>` | Each player macro has a record keyed by ID. |
+| `order` | `Y.Map<number>` | Collection positions preserve the initial scene order. Ties use the record key so concurrent insertions render in the same order. |
+
+The initial binding supports built-in modules. Live FAUST compilation and clock epoch synchronization are planned for later stages.
 
 ### Loop-Prevention Invariant
 - Local mutations executed by `ModularXRStage` run inside `doc.transact(() => { ... }, LOCAL_ORIGIN)`.
@@ -160,8 +163,10 @@ Sent over WebRTC DataChannel `label: "mxr-fast"` (`ordered: false, maxRetransmit
 | :--- | :--- | :--- |
 | `POST /api/scenes` | Upload `.mxr` JSON (up to 512 KB) to R2 | Header `X-Turnstile-Token` and body `MxrScene` JSON → `201 { id: "<10-char base62 of sha256>", url: "https://.../ModularXR/#s=<id>" }` |
 | `GET /api/scenes/:id` | Fetch immutable shared `.mxr` scene | `200 application/vnd.modularxr.scene+json` (`Cache-Control: public, max-age=31536000, immutable`) |
-| `POST /api/rooms` (planned) | Create / allocate live jam room | Optional seed `MxrScene` → `201 { roomId: "ABCD-1234", wsUrl: "wss://.../api/rooms/ABCD-1234/ws" }` |
-| `GET /api/rooms/:roomId/ws` (planned) | Upgrade to `RoomCoordinatorDO` WebSocket | Multiplexes `0x00` Yjs sync (`y-protocols/sync`), `0x01` Yjs awareness, `0x10` WebRTC SDP/ICE JSON, `0x20` binary fast-lane fallback. |
+| `POST /api/rooms` | Create a private live room from a built-in scene | `X-Turnstile-Token` with action `create_room` and a `MxrScene` body → `201 { roomId, url }`. |
+| `GET /api/rooms/:roomId/ws` | Join a room | WebSocket subprotocols `mxr-room-v1` and `mxr-key.<invite-key>`. Payload type `0x00` carries Yjs snapshots and updates. |
+
+The invite key stays in the share link fragment and is sent in the WebSocket handshake over TLS. Each room holds up to eight peers. A successful join or accepted scene update extends its idle expiry by 24 hours. An alarm closes the sockets and deletes the room's SQLite state at expiry. Room edits and undo use Yjs and remain local to that room. The immutable scene links use separate storage and lifetime rules.
 
 ### Turnstile for Short-Link Uploads
 
@@ -199,5 +204,5 @@ cp -n apps/web/.env.example apps/web/.env.local
    - Round-trip encode/decode all 5 binary opcodes (`CLOCK_PING/PONG`, `LIVE_PARAM`, `AVATAR_POSE`, `GHOST_CABLE`).
    - Verify `clockPll` converges phase error `< 0.002` beats within 120 simulated frames without exceeding `±0.15%` BPM slew.
    - Verify `#mxr=` Deflate + Base64URL round-trips `createDefaultStudioStageScene()`.
-3. **Extend `apps/edge-sync` for live rooms**: Implement `RoomCoordinatorDO` (SQLite persistence of merged `Y.encodeStateAsUpdate(doc)` every 5s / on last peer disconnect).
-4. **Extend `SHARE STAGE` for room codes**: Add join and host actions, including `VirtualKeyboard3D` in VR. The desktop and mobile menu already supports copying scene links.
+3. **Live rooms**: `RoomCoordinator` provides invite-checked WebSockets, SQLite persistence, and idle expiry. Desktop and mobile users create and leave rooms in `SHARE STAGE`, and join from an invitation link.
+4. **Extend rooms for the WebRTC fast lane and VR**: Add awareness, peer signaling, relay fallback, clock/pose synchronization, and room entry through the VR keyboard.

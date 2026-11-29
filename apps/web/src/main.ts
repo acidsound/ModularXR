@@ -10,6 +10,7 @@ import {
   createDefaultStudioStageScene,
   createDefaultWave1Scene,
   createEmptyStageScene,
+  parseSharedScene,
   validateMxrScene,
   type MxrModuleNode,
   type MxrScene
@@ -22,6 +23,7 @@ import {
 } from '@modularxr/xr-engine';
 
 import { createSceneLink, loadSceneLink } from './shareScene.js';
+import { createLiveRoom, LiveRoom } from './liveRoom.js';
 
 const BASE = import.meta.env.BASE_URL;
 const WORKLET_URL = `${BASE}audio-worklet/workletProcessor.js`;
@@ -66,6 +68,10 @@ const shareExport = document.getElementById('share-export') as HTMLButtonElement
 let shareRequest: AbortController | undefined;
 let loadRequest: AbortController | undefined;
 let shareSnapshot: MxrScene | undefined;
+let room: LiveRoom | undefined;
+const roomCreate = document.getElementById('room-create') as HTMLButtonElement;
+const roomInvite = document.getElementById('room-invite') as HTMLButtonElement;
+const roomLeave = document.getElementById('room-leave') as HTMLButtonElement;
 
 const strafeLeftBtn = document.getElementById('strafe-left-btn') as HTMLButtonElement;
 const ascendBtn = document.getElementById('ascend-btn') as HTMLButtonElement;
@@ -131,7 +137,9 @@ const stage = new ModularXRStage(canvas, {
   onSceneRestored: (restoredScene) => {
     scene = restoredScene;
     host.loadScene(scene);
+    publishRoomEdit();
   },
+  onSceneMutated: publishRoomEdit,
   onRequestSaveScene: (sc) => writeSavedScene(sc),
   onRequestListScenes: (): SavedSceneSlotSummary[] => [
     ...readSavedScenes().map((s) => ({ id: s.id, label: s.label })),
@@ -158,6 +166,10 @@ const stage = new ModularXRStage(canvas, {
     return true;
   },
   onRequestOpenSdkDrawer: () => {
+    if (room) {
+      statusReadout.textContent = 'LEAVE THE LIVE ROOM TO LOAD A PLUGIN';
+      return;
+    }
     closeDrawers(sdkDrawer);
     sdkDrawer.classList.remove('hidden');
   },
@@ -174,9 +186,10 @@ const stage = new ModularXRStage(canvas, {
   onRequestPanic: (sc) => {
     host.panic(sc);
   },
+  onRequestHistoryStep: (direction) => room?.stepHistory(direction),
   onHistoryChange: (canUndo, canRedo) => {
-    undoBtn.disabled = !canUndo;
-    redoBtn.disabled = !canRedo;
+    undoBtn.disabled = !(room ? room.canUndo : canUndo);
+    redoBtn.disabled = !(room ? room.canRedo : canRedo);
   },
   onSpatialPoseFrame: (lPos, lFwd, lUp, spkL, spkR) => {
     host.updateSpatialSpeakerPose(lPos, lFwd, lUp, spkL, spkR);
@@ -230,6 +243,7 @@ function spawnAndDockModule(mod: MxrModuleNode): void {
   }
   stage.loadScene(scene, false);
   host.addNode(scene, mod.id, mod.typeId);
+  publishRoomEdit();
   if (activeRack && mod.rackId === activeRack.id) {
     statusReadout.textContent = `ADDED ${mod.typeId} TO ${activeRack.title}`;
   }
@@ -373,6 +387,7 @@ async function openShareDrawer(sc: MxrScene): Promise<void> {
   shareSnapshot = structuredClone(sc);
   closeDrawers(shareDrawer);
   shareDrawer.classList.remove('hidden');
+  updateRoomButtons();
   shareUrl.value = '';
   shareUrl.hidden = true;
   shareCopy.disabled = true;
@@ -411,6 +426,124 @@ shareExport.addEventListener('click', () => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+roomCreate.addEventListener('click', async () => {
+  if (room || roomCreate.disabled) return;
+  shareRequest?.abort();
+  const request = new AbortController();
+  shareRequest = request;
+  roomCreate.disabled = true;
+  shareStatus.textContent = 'CREATING ROOM…';
+  try {
+    const invite = await createLiveRoom(structuredClone(scene), shareChallenge, request.signal);
+    request.signal.throwIfAborted();
+    history.replaceState(null, '', invite);
+    connectRoom(invite);
+    shareStatus.textContent = 'ROOM CREATED. COPY INVITE TO SHARE.';
+  } catch (cause) {
+    if (!request.signal.aborted) shareStatus.textContent = cause instanceof Error ? cause.message : 'Could not create a room.';
+  } finally {
+    updateRoomButtons();
+  }
+});
+
+roomInvite.addEventListener('click', async () => {
+  if (!room) return;
+  try {
+    await navigator.clipboard.writeText(room.inviteUrl.href);
+    shareStatus.textContent = 'INVITE COPIED';
+  } catch {
+    shareUrl.value = room.inviteUrl.href;
+    shareUrl.hidden = false;
+    shareCopy.disabled = false;
+    shareUrl.focus();
+    shareUrl.select();
+    shareStatus.textContent = 'SELECTED. COPY THE ROOM INVITE.';
+  }
+});
+
+roomLeave.addEventListener('click', () => leaveRoom(true));
+
+function updateRoomButtons(): void {
+  roomCreate.hidden = !!room;
+  roomCreate.disabled = false;
+  roomInvite.hidden = !room;
+  roomLeave.hidden = !room;
+  updateRoomHistoryButtons();
+}
+
+function updateRoomHistoryButtons(): void {
+  undoBtn.disabled = !(room ? room.canUndo : stage.history.canUndo);
+  redoBtn.disabled = !(room ? room.canRedo : stage.history.canRedo);
+}
+
+function leaveRoom(clearInvite: boolean): void {
+  room?.close();
+  room = undefined;
+  updateRoomButtons();
+  if (clearInvite && location.hash.startsWith('#room=')) {
+    const current = new URL(location.href);
+    current.hash = '';
+    history.replaceState(null, '', current);
+    statusReadout.textContent = 'LEFT LIVE ROOM';
+  }
+}
+
+function connectRoom(invite: URL): void {
+  leaveRoom(false);
+  statusReadout.textContent = 'CONNECTING TO LIVE ROOM…';
+  room = new LiveRoom(invite, (nextScene, first) => {
+    applyRoomScene(nextScene, first);
+    updateRoomHistoryButtons();
+    if (first) statusReadout.textContent = 'LIVE ROOM CONNECTED';
+  }, (message) => {
+    leaveRoom(false);
+    statusReadout.textContent = message;
+    if (!shareDrawer.classList.contains('hidden')) shareStatus.textContent = message;
+  });
+  updateRoomButtons();
+}
+
+function publishRoomEdit(): void {
+  try {
+    room?.publish(scene);
+    if (room) updateRoomHistoryButtons();
+  } catch (cause) {
+    statusReadout.textContent = cause instanceof Error ? cause.message : 'Could not share this edit.';
+  }
+}
+
+function applyRoomScene(nextScene: MxrScene, first: boolean): void {
+  const shape = (value: MxrScene) => JSON.stringify({
+    ...value,
+    modules: value.modules.map(({ params, seqCells, ...node }) => ({
+      ...node,
+      paramIds: Object.keys(params).sort(),
+      seqLengths: seqCells?.map((row) => row.length)
+    }))
+  });
+  if (first || shape(scene) !== shape(nextScene)) {
+    stage.loadScene(nextScene, first);
+    scene = nextScene;
+    host.loadScene(scene);
+    return;
+  }
+  const nodes = new Map(scene.modules.map((node) => [node.id, node]));
+  for (const next of nextScene.modules) {
+    const previous = nodes.get(next.id);
+    if (!previous) continue;
+    for (const [param, value] of Object.entries(next.params)) {
+      if (previous.params[param] !== value) host.setParam(next.id, param, value);
+    }
+    for (const [row, cells] of (next.seqCells ?? []).entries()) {
+      for (const [step, value] of cells.entries()) {
+        if (previous.seqCells?.[row]?.[step] !== value) host.setSeqStep(next.id, row, step, value);
+      }
+    }
+  }
+  Object.assign(scene, nextScene);
+  stage.syncControlsFromScene();
+}
+
 mxrExportBtn.addEventListener('click', async () => {
   mxrTextarea.value = host.running
     ? (await host.exportMxrJson()) || JSON.stringify(scene, null, 2)
@@ -418,19 +551,21 @@ mxrExportBtn.addEventListener('click', async () => {
 });
 
 mxrApplyBtn.addEventListener('click', () => {
-  const parsed = JSON.parse(mxrTextarea.value) as MxrScene;
-  const check = validateMxrScene(parsed);
-  if (!check.valid) {
-    alert(check.errors.join('\n'));
-    return;
+  try {
+    const parsed = room ? parseSharedScene(mxrTextarea.value) : JSON.parse(mxrTextarea.value) as MxrScene;
+    const check = validateMxrScene(parsed);
+    if (!check.valid) throw new Error(check.errors.join('\n'));
+    applyScene(parsed);
+  } catch (cause) {
+    alert(cause instanceof Error ? cause.message : 'Invalid scene.');
   }
-  applyScene(parsed);
 });
 
 function applyScene(nextScene: MxrScene): void {
   stage.loadScene(nextScene, true);
   scene = nextScene;
   host.loadScene(scene);
+  publishRoomEdit();
 }
 
 loadWavefolderBtn.addEventListener('click', async () => {
@@ -533,6 +668,11 @@ async function restoreSharedScene(): Promise<void> {
   await stageReady;
   if (request.signal.aborted) return;
   try {
+    if (location.hash.startsWith('#room=')) {
+      connectRoom(new URL(location.href));
+      return;
+    }
+    if (room) leaveRoom(false);
     const restored = await loadSceneLink(location.hash, request.signal);
     request.signal.throwIfAborted();
     if (!restored) return;

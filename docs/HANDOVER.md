@@ -112,6 +112,7 @@ ModularXR/
 ### D. Sharing & Discovery
 - `apps/web/public/og-preview.jpg` (`1200×630`) + Open Graph, Twitter `summary_large_image`, `WebApplication` JSON-LD, `canonical`, `theme-color`, and SVG favicon in `apps/web/index.html`.
 - Desktop and mobile `SHARE STAGE` builds and restores built-in scene links. Small patches use `#mxr=`; larger patches use `#s=` when Edge Sync and Turnstile are configured. The public Worker endpoint is `https://modularxr-edge-sync.appsoul.workers.dev`. See [Edge Sync deployment settings](DESIGN_MULTIPLAYER_EDGE_SYNC.md#local-deployment-settings).
+- Desktop and mobile live rooms use a private invite link and Yjs to synchronize built-in patches. Rooms expire after 24 hours without a join or scene update.
 
 ---
 
@@ -144,7 +145,7 @@ git push origin main
 ## 6. Next Implementation Priorities (Specs Ready)
 
 1. **Multiplayer & Edge Sync (`packages/net-sync` + `apps/edge-sync`)** — Full implementation blueprint ready in [DESIGN_MULTIPLAYER_EDGE_SYNC.md](file:///docs/DESIGN_MULTIPLAYER_EDGE_SYNC.md) & [SPEC_MXR_FORMAT.md](file:///docs/SPEC_MXR_FORMAT.md):
-   - Next, add Yjs CRDT scene binding (`cables` keyed by `"${toNode}.${toPort}"`), live rooms, and the WebRTC DataChannel fast-lane (`LIVE_PARAM`, `CLOCK_PING/PONG` BPM-slew PLL, 1-Euro filtered 6DoF `AVATAR_POSE`). Extend `SHARE STAGE` to host and join these rooms.
+   - Next, add WebRTC DataChannels and relay fallback for live parameters, master clock PLL and remote pose updates. Extend room controls to VR.
 2. **Electron Desktop Companion (`apps/desktop-director`)** — Full implementation blueprint ready in [DESIGN_DESKTOP_COMPANION.md](file:///docs/DESIGN_DESKTOP_COMPANION.md):
    - Dual-window Director Control Deck + borderless 1080p60/1440p60 OBS Clean-Feed (`DirectorCameraRig`), `utilityProcess` local/LAN bridge (`ws://0.0.0.0:9420` supporting both Desktop and Quest 3 Wi-Fi pairing), zero-dependency UDP OSC 1.0 (TouchOSC), Ableton Link PLL, Native MIDI/DC-coupled audio I/O, and un-reserving `BROADCAST DIRECTOR`.
 3. **Quest 3 Native (Android NDK / OpenXR)**:

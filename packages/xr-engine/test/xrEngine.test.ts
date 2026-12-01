@@ -220,6 +220,7 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
       'toggle_xr_mode',
       'cycle_skin',
       'cycle_cables',
+      'toggle_move_rot_lock',
       'open_camera',
       'open_sdk',
       'open_mxr',

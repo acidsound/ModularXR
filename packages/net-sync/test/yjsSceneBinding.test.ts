@@ -1,7 +1,7 @@
 import { createDefaultStudioStageScene, createDefaultWave1Scene } from '@modularxr/scene-schema';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { createRoomHistory, decodeRoomFrame, LOCAL_SCENE_ORIGIN, readRoomScene, roomSnapshotFrame, writeSceneChanges } from '../src/index.js';
+import { createRoomHistory, decodeRoomFrame, LIVE_PARAM_ORIGIN, LOCAL_SCENE_ORIGIN, readRoomScene, roomSnapshotFrame, writeLiveParam, writeSceneChanges } from '../src/index.js';
 
 function peers(scene = createDefaultStudioStageScene()) {
   const first = new Y.Doc();
@@ -128,5 +128,34 @@ describe('Yjs scene binding', () => {
     exchange(first, second);
     expect(readRoomScene(first).cables.some((c) => c.fromNode === 'kick_1')).toBe(false);
     expect(readRoomScene(first)).toEqual(readRoomScene(second));
+  });
+
+  it('streams live parameter updates asynchronously and coalesces drag into one undo step', () => {
+    const { first, second, scene } = peers();
+    const history = createRoomHistory(first);
+    const origins: unknown[] = [];
+    first.on('update', (_u: Uint8Array, origin: unknown) => origins.push(origin));
+
+    const originalSwing = scene.modules.find((m) => m.id === 'clk_1')!.params.swing;
+    expect(writeLiveParam(first, 'clk_1', 'swing', 0.45)).toBe(true);
+    exchange(first, second);
+    expect(readRoomScene(second).modules.find((m) => m.id === 'clk_1')!.params.swing).toBe(0.45);
+
+    expect(writeLiveParam(first, 'clk_1', 'swing', 0.78)).toBe(true);
+    exchange(first, second);
+    expect(readRoomScene(second).modules.find((m) => m.id === 'clk_1')!.params.swing).toBe(0.78);
+
+    const committed = structuredClone(scene);
+    committed.modules.find((m) => m.id === 'clk_1')!.params.swing = 0.82;
+    writeSceneChanges(first, scene, committed);
+    history.stopCapturing();
+    exchange(first, second);
+    expect(readRoomScene(second).modules.find((m) => m.id === 'clk_1')!.params.swing).toBe(0.82);
+    expect(origins).toEqual([LIVE_PARAM_ORIGIN, LIVE_PARAM_ORIGIN, LOCAL_SCENE_ORIGIN]);
+
+    expect(history.undo()).toBeTruthy();
+    exchange(first, second);
+    expect(readRoomScene(second).modules.find((m) => m.id === 'clk_1')!.params.swing).toBe(originalSwing);
+    history.destroy();
   });
 });

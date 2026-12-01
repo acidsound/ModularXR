@@ -3,6 +3,7 @@ export * from './skins.js';
 export * from './catalog.js';
 export * from './defaultScene.js';
 export * from './sharedScene.js';
+export * from './sampleSources.js';
 
 import type { StageSkinId } from './skins.js';
 
@@ -31,6 +32,7 @@ export interface MxrModuleNode {
   seqCells?: number[][];
   seqSerialNextId?: string | null;
   seqParallelSyncId?: string | null;
+  sampleSource?: string;
 }
 
 export interface MxrCable {

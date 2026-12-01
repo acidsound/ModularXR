@@ -12,6 +12,7 @@ export type StageSystemAction =
   | 'toggle_xr_mode'
   | 'cycle_skin'
   | 'cycle_cables'
+  | 'toggle_move_rot_lock'
   | 'open_camera'
   | 'open_sdk'
   | 'open_mxr'
@@ -59,7 +60,8 @@ function buildMainItems(
   audioPlaying: boolean,
   xrMode: 'vr' | 'mr',
   skinId: StageSkinId,
-  cableMode: CableVisibilityMode
+  cableMode: CableVisibilityMode,
+  moveRotationLock: boolean
 ): MenuItemSpec[] {
   const skin = getStageSkin(skinId);
   return [
@@ -94,6 +96,13 @@ function buildMainItems(
       label: 'CABLE VISIBILITY',
       badge: cableBadge(cableMode),
       accent: '#38E8DF'
+    },
+    {
+      id: 'move_rot_lock',
+      action: 'toggle_move_rot_lock',
+      label: 'MOVE ORIENTATION',
+      badge: moveRotationLock ? 'ROT LOCKED' : 'RAY NORMAL',
+      accent: moveRotationLock ? '#FFA502' : '#2ED573'
     },
     {
       id: 'camera',
@@ -157,6 +166,7 @@ export class StageSystemMenu3D {
   private xrMode: 'vr' | 'mr' = 'vr';
   private skinId: StageSkinId = 'studio_metal';
   private cableMode: CableVisibilityMode = 'solid';
+  private moveRotationLock = false;
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -167,7 +177,7 @@ export class StageSystemMenu3D {
     this.group.renderOrder = 40;
 
     const backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.38, 0.62),
+      new THREE.PlaneGeometry(0.38, 0.66),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -177,7 +187,7 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    backPlate.position.set(0, -0.055, -0.003);
+    backPlate.position.set(0, -0.074, -0.003);
     backPlate.renderOrder = 40;
     this.group.add(backPlate);
 
@@ -202,8 +212,8 @@ export class StageSystemMenu3D {
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
-    // Pre-allocate 14 reusable row meshes
-    for (let i = 0; i < 14; i++) {
+    // Pre-allocate 15 reusable row meshes
+    for (let i = 0; i < 15; i++) {
       const btn = new THREE.Mesh(
         new THREE.PlaneGeometry(0.34, 0.034),
         new THREE.MeshBasicMaterial({
@@ -295,9 +305,15 @@ export class StageSystemMenu3D {
     if (this.view === 'main') this.rebuildRows();
   }
 
+  setMoveRotationLock(locked: boolean): void {
+    if (this.moveRotationLock === locked) return;
+    this.moveRotationLock = locked;
+    if (this.view === 'main') this.rebuildRows();
+  }
+
   private rebuildRows(): void {
     if (this.view === 'main') {
-      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode, this.skinId, this.cableMode);
+      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode, this.skinId, this.cableMode, this.moveRotationLock);
     } else if (this.view === 'camera') {
       this.activeSpecs = [
         ...CAMERA_PRESETS.map((c) => ({

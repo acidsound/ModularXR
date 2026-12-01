@@ -25,7 +25,11 @@ import {
   installStudioSoftboxEnvironment
 } from './environment/studioHdri.js';
 import type { TelemetryFrame } from '@modularxr/audio-host';
+import { PercStrikeDetector } from './input/PercStrikeDetector.js';
+import { PoseSmoother3D } from './input/PoseSmoother.js';
+import { computeRayNormalPlaneQuaternion } from './input/RayPlacement.js';
 import { XrControlGesture, XrControlPicker, type XrControlHit } from './input/XrControlGesture.js';
+import { XrControllerVisual, type XrControllerMode } from './input/XrControllerVisuals.js';
 import { UndoRedoManager } from './history/UndoRedoManager.js';
 import {
   ZeroGLocomotion,
@@ -58,6 +62,7 @@ import {
   StageSystemMenu3D,
   type SavedSceneSlotSummary
 } from './ui/StageSystemMenu3D.js';
+import { SwatchPopout3D } from './ui/SwatchPopout3D.js';
 import { VirtualKeyboard3D } from './ui/VirtualKeyboard3D.js';
 
 export type CameraPresetId =
@@ -150,6 +155,7 @@ export class ModularXRStage {
   readonly contextMenu3D = new ObjectContextMenu3D();
   readonly systemMenu3D = new StageSystemMenu3D();
   readonly keyboard3D = new VirtualKeyboard3D();
+  readonly swatchPopout3D = new SwatchPopout3D();
   readonly history = new UndoRedoManager(100);
 
   private currentScene: MxrScene | null = null;
@@ -169,6 +175,7 @@ export class ModularXRStage {
   performLock = false;
   paintMode = false;
   grabMode = false;
+  moveRotationLock = false;
   activeSwatchHex: string = STUDIO_PALETTE_5[0].hex;
 
   private selectedEntity: SelectedStageEntity | null = null;
@@ -220,6 +227,19 @@ export class ModularXRStage {
 
   private xrControllers: THREE.Group[] = [];
   private xrGrips: THREE.Group[] = [];
+  private readonly xrControllerVisuals: XrControllerVisual[] = [];
+  private readonly xrRayLines: THREE.Line[] = [];
+  private readonly xrControllerModes: XrControllerMode[] = ['ray', 'ray'];
+  private readonly xrControllerSmoothers: PoseSmoother3D[] = [
+    new PoseSmoother3D(12.0, 0.08, 12.0, 0.1),
+    new PoseSmoother3D(12.0, 0.08, 12.0, 0.1)
+  ];
+  private readonly xrSmoothedPos: THREE.Vector3[] = [new THREE.Vector3(), new THREE.Vector3()];
+  private readonly xrSmoothedQuat: THREE.Quaternion[] = [new THREE.Quaternion(), new THREE.Quaternion()];
+  private readonly xrSmoothedValid = [false, false];
+  private readonly xrPaletteSmoother = new PoseSmoother3D(5.5, 0.06, 6.0, 0.08);
+  private readonly xrMoveSmoother = new PoseSmoother3D(7.0, 0.08, 7.5, 0.09);
+  private readonly percStrikeDetector = new PercStrikeDetector();
   private readonly xrControlPicker = new XrControlPicker();
   private xrControlBlockers: THREE.Object3D[] = [];
   private readonly xrGestures: Array<XrControlGesture | null> = [null, null];
@@ -229,19 +249,24 @@ export class ModularXRStage {
   private xrGripInputSources: (XRInputSource | null)[] = [null, null];
   private xrStickLatched = false;
   private xrRightStickLatched = false;
+  private xrRightStickYLatched = false;
   private xrBtnLatched = { a: false, b: false, x: false, y: false, rightStickBtn: false };
   private xrLocomotionGrab = false;
   private xrMovingModuleId: string | null = null;
   private xrMovingRackId: string | null = null;
   private xrMoveDist = 0.65;
+  private lastTickSec = 0;
 
   private readonly tmpCamPos = new THREE.Vector3();
   private readonly tmpCamFwd = new THREE.Vector3();
   private readonly tmpCamUp = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpQuatB = new THREE.Quaternion();
+  private readonly tmpEuler = new THREE.Euler(0, 0, 0, 'XYZ');
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
+  private readonly tmpVecD = new THREE.Vector3();
   private readonly zeroGInput: ZeroGInputState = { forward: 0, right: 0, ascend: 0, boost: false };
   private lastHoverRaycastMs = 0;
 
@@ -292,6 +317,8 @@ export class ModularXRStage {
       this.systemMenu3D.group,
       this.keyboard3D.group
     );
+
+    this.scene.add(this.swatchPopout3D.group);
 
     this.setupLighting();
     this.bindInputHandlers();
@@ -489,14 +516,25 @@ export class ModularXRStage {
         })
       );
       ctrl.add(rayLine);
+      this.xrRayLines.push(rayLine);
+      const visual = new XrControllerVisual(i === 0 ? STUDIO_PALETTE_5[0].hex : this.activeSwatchHex);
+      ctrl.add(visual.controllerGroup);
+      this.scene.add(visual.pinchGroup);
+      this.xrControllerVisuals.push(visual);
       this.locomotion.rigGroup.add(ctrl);
       this.xrControllers.push(ctrl);
 
       ctrl.addEventListener('connected', (ev) => {
         this.xrGripInputSources[i] = (ev as unknown as { data: XRInputSource }).data ?? null;
+        this.xrSmoothedValid[i] = false;
+        this.xrControllerSmoothers[i]?.reset();
       });
       ctrl.addEventListener('disconnected', () => {
         this.xrGripInputSources[i] = null;
+        this.xrSmoothedValid[i] = false;
+        this.xrControllerSmoothers[i]?.reset();
+        this.setXrControllerMode(i, 'ray');
+        this.percStrikeDetector.reset();
         if (this.activeCableOp?.xrControllerIndex === i) this.cancelActiveCableOp();
         this.xrMenuPress[i] = false;
         this.releaseXrControl(i);
@@ -544,6 +582,7 @@ export class ModularXRStage {
       });
 
       ctrl.addEventListener('selectstart', () => {
+        if (this.xrControllerModes[i] === 'drumstick') return;
         // Menus that need user activation run on select.
         this.xrMenuPress[i] = this.systemMenu3D.isOpen || this.contextMenu3D.isOpen;
         if (this.xrMenuPress[i]) return;
@@ -554,6 +593,10 @@ export class ModularXRStage {
             this.xrGestures[i] = new XrControlGesture(hit, this.raycaster.ray, this.getXrControlRotation(i));
             this.selectModuleById(hit.control.nodeId);
             this.showXrControlGlow(i, hit.control, true);
+            if (hit.near) {
+              this.setXrControllerMode(i, 'direct_pinch');
+              this.updateDirectPinchVisual(i, hit.control);
+            }
           }
           return;
         }
@@ -596,9 +639,34 @@ export class ModularXRStage {
     return (grip.visible ? grip : this.xrControllers[index]!).getWorldQuaternion(this.tmpQuat);
   }
 
+  private setXrControllerMode(index: number, mode: XrControllerMode): void {
+    this.xrControllerModes[index] = mode;
+    const visual = this.xrControllerVisuals[index];
+    if (visual) visual.setMode(mode);
+    const ray = this.xrRayLines[index];
+    if (ray) ray.visible = mode === 'ray';
+  }
+
+  private updateDirectPinchVisual(index: number, control: InteractiveControl3D): void {
+    const visual = this.xrControllerVisuals[index];
+    const xr = control.xr;
+    if (!visual || !xr) return;
+    xr.glowAnchor.updateWorldMatrix(true, false);
+    xr.glowAnchor.getWorldPosition(this.tmpVecA);
+    xr.glowAnchor.getWorldQuaternion(this.tmpQuat);
+    visual.pinchGroup.position.copy(this.tmpVecA);
+    visual.pinchGroup.quaternion.copy(this.tmpQuat);
+    if (control.kind === 'dial') {
+      const twist = (0.5 - control.value) * (Math.PI * 1.5);
+      this.tmpQuatB.setFromAxisAngle(this.tmpVecB.set(0, 0, 1), twist);
+      visual.pinchGroup.quaternion.multiply(this.tmpQuatB);
+    }
+  }
+
   private findXrControl(index: number): XrControlHit | null {
     const source = this.xrGripInputSources[index];
     if (!source?.gamepad || source.hand || !this.xrControllers[index]?.visible ||
+        this.xrControllerModes[index] === 'drumstick' ||
         this.paintMode || this.keyboard3D.isOpen || this.contextMenu3D.isOpen || this.systemMenu3D.isOpen ||
         this.activeCableOp || this.xrMovingRackId || this.xrMovingModuleId || this.xrLocomotionGrab) return null;
     if (this.palette3D.isOpen &&
@@ -634,6 +702,9 @@ export class ModularXRStage {
     if (!this.xrGestures[index]) return;
     this.xrGestures[index] = null;
     this.showXrControlGlow(index, null, false);
+    if (this.xrControllerModes[index] === 'direct_pinch') {
+      this.setXrControllerMode(index, 'ray');
+    }
     if (!this.xrGestures.some(Boolean)) this.finishXrControlHistory();
   }
 
@@ -669,6 +740,9 @@ export class ModularXRStage {
     const gesture = this.xrGestures[index];
     if (gesture) {
       this.applyXrControlValue(gesture.control, gesture.sample(this.raycaster.ray, this.getXrControlRotation(index)));
+      if (gesture.near) {
+        this.updateDirectPinchVisual(index, gesture.control);
+      }
       return gesture.control;
     }
     const target = this.findXrControl(index)?.control;
@@ -691,6 +765,13 @@ export class ModularXRStage {
   }
 
   private aimRayFromController(ctrl: THREE.Group): void {
+    const idx = this.xrControllers.indexOf(ctrl);
+    if (idx >= 0 && this.xrSmoothedValid[idx]) {
+      this.tmpVecA.copy(this.xrSmoothedPos[idx]!);
+      this.tmpVecB.set(0, 0, -1).applyQuaternion(this.xrSmoothedQuat[idx]!).normalize();
+      this.raycaster.set(this.tmpVecA, this.tmpVecB);
+      return;
+    }
     ctrl.getWorldPosition(this.tmpVecA);
     this.tmpVecB.set(0, 0, -1).applyQuaternion(ctrl.getWorldQuaternion(this.tmpQuat)).normalize();
     this.raycaster.set(this.tmpVecA, this.tmpVecB);
@@ -736,6 +817,8 @@ export class ModularXRStage {
         this.history.beginTransaction(this.currentScene, `MOVE RACK ${rid}`);
         this.xrMovingRackId = rid;
         this.xrMoveDist = Math.max(0.3, Math.min(1.6, rackHit.distance));
+        const rGroup = this.builder.movableRacks.get(rid)?.group;
+        this.xrMoveSmoother.reset(rGroup?.position, rGroup?.quaternion);
         this.selectRackById(rid);
         this.callbacks.onStatusReadout?.(`MOVING RACK ${rid}`);
         return true;
@@ -751,6 +834,8 @@ export class ModularXRStage {
         this.detachModuleFromRack(mid);
         this.xrMovingModuleId = mid;
         this.xrMoveDist = Math.max(0.28, Math.min(1.5, mHits[0]!.distance));
+        const mvRoot = this.builder.movableModules.get(mid)?.root;
+        this.xrMoveSmoother.reset(mvRoot?.position, mvRoot?.quaternion);
         this.selectModuleById(mid);
         this.callbacks.onStatusReadout?.(`MOVING MODULE ${mid}`);
         return true;
@@ -1348,10 +1433,22 @@ export class ModularXRStage {
 
   togglePalette(open?: boolean): boolean {
     const next = this.palette3D.toggle(open);
-    if (next && !this.renderer.xr.isPresenting) {
-      this.positionDesktopPalette();
+    if (next) {
+      this.xrPaletteSmoother.reset();
+      if (!this.renderer.xr.isPresenting) {
+        this.positionDesktopPalette();
+      }
     }
     return next;
+  }
+
+  toggleMoveRotationLock(locked?: boolean): boolean {
+    this.moveRotationLock = locked ?? !this.moveRotationLock;
+    this.systemMenu3D.setMoveRotationLock(this.moveRotationLock);
+    this.callbacks.onStatusReadout?.(
+      this.moveRotationLock ? 'MOVE ORIENTATION: ROTATION LOCKED' : 'MOVE ORIENTATION: RAY NORMAL'
+    );
+    return this.moveRotationLock;
   }
 
   cycleCableVisibility(): CableVisibilityMode {
@@ -1374,6 +1471,13 @@ export class ModularXRStage {
     const nextIdx = ((baseIdx + delta) % STUDIO_PALETTE_5.length + STUDIO_PALETTE_5.length) % STUDIO_PALETTE_5.length;
     const next = STUDIO_PALETTE_5[nextIdx]!;
     this.activeSwatchHex = next.hex;
+    const rightIdx = this.getHandedControllerIndex('right');
+    this.xrControllerVisuals[rightIdx]?.setColor(next.hex);
+    this.swatchPopout3D.show(next.hex, this.lastTickSec);
+    if (this.activeCableOp) {
+      this.activeCableOp.colorHex = next.hex;
+      this.updateCableGhostFromRay();
+    }
     this.callbacks.onStatusReadout?.(`PAINT SWATCH: ${next.label} (${next.hex})`);
     return next.hex;
   }
@@ -2235,6 +2339,9 @@ export class ModularXRStage {
           case 'cycle_cables':
             this.cycleCableVisibility();
             break;
+          case 'toggle_move_rot_lock':
+            this.toggleMoveRotationLock();
+            break;
           case 'open_camera':
             if (this.xrMode === 'mr') {
               this.callbacks.onStatusReadout?.('CAMERA PRESETS DISABLED IN MR PASSTHROUGH');
@@ -3066,10 +3173,31 @@ export class ModularXRStage {
     const dt = (nowMs - this.lastFrame) / 1000;
     const tSec = (nowMs - this.animStart) / 1000;
     this.lastFrame = nowMs;
+    this.lastTickSec = tSec;
 
     const presenting = this.renderer.xr.isPresenting;
 
     if (presenting && this.xrControllers.length >= 2) {
+      // Update 1-Euro smoothed world poses for both XR controllers
+      for (let ci = 0; ci < 2; ci++) {
+        const c = this.xrControllers[ci]!;
+        if (c.visible) {
+          c.getWorldPosition(this.tmpVecA);
+          c.getWorldQuaternion(this.tmpQuat);
+          this.xrControllerSmoothers[ci]!.filterPose(
+            this.tmpVecA,
+            this.tmpQuat,
+            dt,
+            this.xrSmoothedPos[ci]!,
+            this.xrSmoothedQuat[ci]!
+          );
+          this.xrSmoothedValid[ci] = true;
+        } else {
+          this.xrSmoothedValid[ci] = false;
+          this.xrControllerSmoothers[ci]!.reset();
+        }
+      }
+
       const leftIdx = this.getHandedControllerIndex('left');
       const rightIdx = this.getHandedControllerIndex('right');
       const leftCtrl = this.xrControllers[leftIdx]!;
@@ -3078,12 +3206,13 @@ export class ModularXRStage {
       const rightSrc = this.xrGripInputSources[rightIdx]?.handedness === 'right' ? this.xrGripInputSources[rightIdx] : null;
 
       if (this.palette3D.isOpen) {
-        leftCtrl.getWorldPosition(this.tmpVecA);
-        leftCtrl.getWorldQuaternion(this.tmpQuat);
-        this.tmpVecC.set(0, 0.16, -0.08).applyQuaternion(this.tmpQuat);
-        this.tmpVecA.add(this.tmpVecC);
+        const lPos = this.xrSmoothedValid[leftIdx] ? this.xrSmoothedPos[leftIdx]! : leftCtrl.getWorldPosition(this.tmpVecA);
+        const lQuat = this.xrSmoothedValid[leftIdx] ? this.xrSmoothedQuat[leftIdx]! : leftCtrl.getWorldQuaternion(this.tmpQuat);
+        this.tmpVecC.set(0, 0.16, -0.08).applyQuaternion(lQuat);
+        this.tmpVecA.copy(lPos).add(this.tmpVecC);
         this.camera.getWorldQuaternion(this.tmpQuat);
-        this.palette3D.attachToPose(this.tmpVecA, this.tmpQuat);
+        this.xrPaletteSmoother.filterPose(this.tmpVecA, this.tmpQuat, dt, this.tmpVecD, this.tmpQuatB);
+        this.palette3D.attachToPose(this.tmpVecD, this.tmpQuatB);
 
         const stickX = leftSrc?.gamepad?.axes[2] ?? 0;
         if (Math.abs(stickX) > 0.65) {
@@ -3155,9 +3284,63 @@ export class ModularXRStage {
         this.xrRightStickLatched = false;
       }
 
+      // Right Controller Thumbstick Y: Push Up -> Drumstick Mode, Pull Down -> Control Ray Mode
+      const rightStickY = rightSrc?.gamepad?.axes[3] ?? 0;
+      if (rightStickY < -0.65) {
+        if (!this.xrRightStickYLatched && this.xrControllerModes[rightIdx] !== 'drumstick') {
+          this.releaseXrControl(rightIdx);
+          if (this.activeCableOp?.xrControllerIndex === rightIdx) this.cancelActiveCableOp();
+          this.setXrControllerMode(rightIdx, 'drumstick');
+          this.percStrikeDetector.reset();
+          this.callbacks.onStatusReadout?.('CONTROLLER MODE: DRUMSTICK');
+          this.xrRightStickYLatched = true;
+        }
+      } else if (rightStickY > 0.65) {
+        if (!this.xrRightStickYLatched && this.xrControllerModes[rightIdx] === 'drumstick') {
+          this.setXrControllerMode(rightIdx, 'ray');
+          this.percStrikeDetector.reset();
+          this.callbacks.onStatusReadout?.('CONTROLLER MODE: CONTROL RAY');
+          this.xrRightStickYLatched = true;
+        }
+      } else {
+        this.xrRightStickYLatched = false;
+      }
+
+      // Update floating color swatch pop-out above right controller
+      this.swatchPopout3D.setPinned(this.paintMode, this.activeSwatchHex);
+      if (rightCtrl.visible) {
+        const rPos = this.xrSmoothedValid[rightIdx] ? this.xrSmoothedPos[rightIdx]! : rightCtrl.getWorldPosition(this.tmpVecA);
+        this.tmpVecC.copy(rPos).add(this.tmpVecB.set(0, 0.085, -0.02));
+        this.camera.getWorldQuaternion(this.tmpQuat);
+        this.swatchPopout3D.update(tSec, this.tmpVecC, this.tmpQuat);
+      } else {
+        this.swatchPopout3D.group.visible = false;
+      }
+
+      // Drumstick velocity strike detection against SpatialPercPads normal planes
+      if (this.xrControllerModes[rightIdx] === 'drumstick' && rightCtrl.visible) {
+        const rightVisual = this.xrControllerVisuals[rightIdx];
+        if (rightVisual) {
+          rightVisual.getDrumstickTipWorldPosition(this.tmpVecA);
+          const percTargets = this.builder.spatialInstruments.filter((sp) => sp.typeId === 'SpatialPercPads');
+          const strikes = this.percStrikeDetector.sample(this.tmpVecA, percTargets, dt, tSec);
+          for (const strike of strikes) {
+            this.callbacks.onParamChange?.(strike.nodeId, 'strike_vel', strike.velocityNorm);
+            setTimeout(() => this.callbacks.onParamChange?.(strike.nodeId, 'strike_vel', 0.0), 35);
+            const actuator = (rightSrc?.gamepad as (Gamepad & {
+              hapticActuators?: Array<{ pulse?: (v: number, d: number) => void }>
+            }) | undefined)?.hapticActuators?.[0];
+            actuator?.pulse?.(strike.velocityNorm, 24);
+            this.callbacks.onStatusReadout?.(
+              `PERC STRIKE (${strike.nodeId}) · ${Math.round(strike.velocityNorm * 100)}%`
+            );
+          }
+        }
+      }
+
       if (this.xrLocomotionGrab) {
         rightCtrl.getWorldPosition(this.tmpVecA);
-        this.locomotion.updateWorldGrab(this.tmpVecA);
+        this.locomotion.updateWorldGrab(this.tmpVecA, dt);
       } else if (this.activeCableOp) {
         const index = this.activeCableOp.xrControllerIndex ?? rightIdx;
         this.aimRayFromController(this.xrControllers[index]!);
@@ -3169,8 +3352,23 @@ export class ModularXRStage {
         const mv = this.builder.movableModules.get(this.xrMovingModuleId);
         const mod = this.currentScene.modules.find((m) => m.id === this.xrMovingModuleId);
         if (mv && mod) {
-          mv.root.position.set(this.tmpVecA.x, Math.max(0.25, this.tmpVecA.y), this.tmpVecA.z);
+          if (this.moveRotationLock) {
+            this.tmpQuatB.copy(mv.root.quaternion);
+          } else {
+            computeRayNormalPlaneQuaternion(
+              this.raycaster.ray.direction,
+              this.xrSmoothedValid[rightIdx] ? this.xrSmoothedQuat[rightIdx]! : rightCtrl.getWorldQuaternion(this.tmpQuat),
+              this.tmpQuatB
+            );
+          }
+          this.xrMoveSmoother.filterPose(this.tmpVecA, this.tmpQuatB, dt, this.tmpVecD, this.tmpQuat);
+          mv.root.position.set(this.tmpVecD.x, Math.max(0.25, this.tmpVecD.y), this.tmpVecD.z);
           mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+          if (!this.moveRotationLock) {
+            mv.root.quaternion.copy(this.tmpQuat);
+            this.tmpEuler.setFromQuaternion(this.tmpQuat, 'XYZ');
+            mod.rotation = [this.tmpEuler.x, this.tmpEuler.y, this.tmpEuler.z];
+          }
           this.cables3D.refreshTransforms(this.builder.jackMap);
           this.updateGrabFocusHud();
         }
@@ -3180,8 +3378,23 @@ export class ModularXRStage {
         const rEntry = this.builder.movableRacks.get(this.xrMovingRackId);
         const rack = this.currentScene.racks?.find((r) => r.id === this.xrMovingRackId);
         if (rEntry && rack) {
-          rEntry.group.position.set(this.tmpVecA.x, Math.max(1.06, this.tmpVecA.y), this.tmpVecA.z);
+          if (this.moveRotationLock) {
+            this.tmpQuatB.copy(rEntry.group.quaternion);
+          } else {
+            computeRayNormalPlaneQuaternion(
+              this.raycaster.ray.direction,
+              this.xrSmoothedValid[rightIdx] ? this.xrSmoothedQuat[rightIdx]! : rightCtrl.getWorldQuaternion(this.tmpQuat),
+              this.tmpQuatB
+            );
+          }
+          this.xrMoveSmoother.filterPose(this.tmpVecA, this.tmpQuatB, dt, this.tmpVecD, this.tmpQuat);
+          rEntry.group.position.set(this.tmpVecD.x, Math.max(1.06, this.tmpVecD.y), this.tmpVecD.z);
           rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
+          if (!this.moveRotationLock) {
+            rEntry.group.quaternion.copy(this.tmpQuat);
+            this.tmpEuler.setFromQuaternion(this.tmpQuat, 'XYZ');
+            rack.rotation = [this.tmpEuler.x, this.tmpEuler.y, this.tmpEuler.z];
+          }
           propagateRackTransformToModules(this.currentScene, rack);
           this.cables3D.refreshTransforms(this.builder.jackMap);
           this.syncTargetRackUI();
@@ -3306,6 +3519,10 @@ export class ModularXRStage {
       glow.geometry.dispose();
       glow.material.dispose();
     }
+    for (const visual of this.xrControllerVisuals) {
+      visual.dispose();
+    }
+    this.swatchPopout3D.dispose();
     this.palettePreview?.dispose();
     this.envTex?.dispose();
     this.renderer.dispose();

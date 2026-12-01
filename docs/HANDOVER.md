@@ -7,6 +7,7 @@
 > - [SPEC_MXR_FORMAT.md](file:///docs/SPEC_MXR_FORMAT.md) — `.mxr` v1.0.0 JSON & `.mxrb` bundle format specification
 > - [DESIGN_MULTIPLAYER_EDGE_SYNC.md](file:///docs/DESIGN_MULTIPLAYER_EDGE_SYNC.md) — `packages/net-sync` & `apps/edge-sync` (Cloudflare Workers + DO + R2 + Yjs + WebRTC PLL/IK) blueprint
 > - [DESIGN_DESKTOP_COMPANION.md](file:///docs/DESIGN_DESKTOP_COMPANION.md) — `apps/desktop-director` (Electron OBS Clean-Feed Director + UDP TouchOSC + Ableton Link + MIDI Bridge) blueprint
+> - [DESIGN_SAMPLER_SOURCES.md](file:///docs/DESIGN_SAMPLER_SOURCES.md) — Strudel/TidalCycles `strudel.json` + external curation site + XR-first sample browser UX blueprint
 
 ---
 

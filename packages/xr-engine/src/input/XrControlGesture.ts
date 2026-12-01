@@ -65,7 +65,7 @@ export class XrControlPicker {
 export class XrControlGesture {
   readonly control: InteractiveControl3D;
   private rawValue: number;
-  private readonly near: boolean;
+  readonly near: boolean;
   private previousY: number | null = null;
   private readonly previousRotation = new THREE.Quaternion();
   private readonly rotation = new THREE.Quaternion();

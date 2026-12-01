@@ -291,12 +291,12 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'out_d', label: 'OUT D', direction: 'output', signalHint: 'bipolar_cv' }
     ],
     params: [
-      { id: 'row1_mix', label: 'ROW A', kind: 'fader', defaultNorm: 0.78, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row2_mix', label: 'ROW B', kind: 'fader', defaultNorm: 0.65, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row3_mix', label: 'ROW C', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'row4_mix', label: 'ROW D', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => `${Math.round(n * 100)}%` },
+      { id: 'row1_mix', label: 'ROW A', kind: 'fader', defaultNorm: 0.78, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
+      { id: 'row2_mix', label: 'ROW B', kind: 'fader', defaultNorm: 0.65, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
+      { id: 'row3_mix', label: 'ROW C', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
+      { id: 'row4_mix', label: 'ROW D', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
       { id: 'cross_tilt', label: 'CROSS', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
-      { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 1.0, steps: 2, stateLabels: ['UNI', 'BI'] }
+      { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['UNI', 'BI'] }
     ]
   },
   {

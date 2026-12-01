@@ -259,7 +259,7 @@ export function createDefaultStudioStageScene(): MxrScene {
         rackId: 'rack_synth',
         slotX: 21 * xrHpM,
         position: [21 * xrHpM, 1.44, -0.44],
-        params: { bipolar_mode: 1.0, row1_mix: 0.94, row2_mix: 0.84, row3_mix: 0.78, row4_mix: 0.88, cross_tilt: 0.9 }
+        params: { bipolar_mode: 0.0, row1_mix: 0.88, row2_mix: 0.68, row3_mix: 0.56, row4_mix: 0.76, cross_tilt: 0.9 }
       },
       {
         id: 'vca_1',

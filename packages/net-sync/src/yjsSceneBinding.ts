@@ -2,12 +2,28 @@ import { parseSharedScene, type MxrCable, type MxrModuleNode, type MxrScene } fr
 import * as Y from 'yjs';
 
 export const LOCAL_SCENE_ORIGIN = Symbol('local scene edit');
+export const LIVE_PARAM_ORIGIN = Symbol('live param edit');
 
 export function createRoomHistory(doc: Y.Doc): Y.UndoManager {
   return new Y.UndoManager([...doc.share.values()], {
-    trackedOrigins: new Set([LOCAL_SCENE_ORIGIN]),
-    captureTimeout: 0
+    trackedOrigins: new Set([LOCAL_SCENE_ORIGIN, LIVE_PARAM_ORIGIN]),
+    captureTimeout: 1000
   });
+}
+
+/**
+ * Lightweight live parameter update for real-time sharing while dragging knobs,
+ * faders, or spatial instruments (avoids full scene diffing/serialization).
+ */
+export function writeLiveParam(doc: Y.Doc, nodeId: string, paramId: string, value: number): boolean {
+  if (!Number.isFinite(value)) return false;
+  const paramsRoot = doc.getMap<Y.Map<number>>('params');
+  const modParams = paramsRoot.get(nodeId);
+  if (!modParams || modParams.get(paramId) === value) return false;
+  doc.transact(() => {
+    modParams.set(paramId, value);
+  }, LIVE_PARAM_ORIGIN);
+  return true;
 }
 
 type Fields = Record<string, unknown>;

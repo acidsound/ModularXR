@@ -121,6 +121,7 @@ const stage = new ModularXRStage(canvas, {
   onReadTelemetry: () => host.running && host.readTelemetry(telemetryFrame) ? telemetryFrame : null,
   onParamChange: (nodeId, paramId, normalized) => {
     host.setParam(nodeId, paramId, normalized);
+    room?.publishLiveParam(nodeId, paramId, normalized);
   },
   onSeqStepChange: (nodeId, row, step, state) => {
     host.setSeqStep(nodeId, row, step, state);

@@ -4,6 +4,7 @@ import {
   createRoomHistory,
   decodeRoomFrame,
   documentFromUpdate,
+  LIVE_PARAM_ORIGIN,
   LOCAL_SCENE_ORIGIN,
   MAX_ROOM_STATE_BYTES,
   MAX_ROOM_UPDATE_BYTES,
@@ -14,6 +15,7 @@ import {
   ROOM_KEY_PROTOCOL_PREFIX,
   ROOM_PROTOCOL,
   roomUpdateFrame,
+  writeLiveParam,
   writeSceneChanges
 } from '@modularxr/net-sync';
 import { MAX_SHARED_SCENE_BYTES, parseSharedScene, type MxrScene } from '@modularxr/scene-schema';
@@ -23,6 +25,8 @@ interface Invite {
   roomId: string;
   key: string;
 }
+
+const LIVE_PARAM_FLUSH_INTERVAL_MS = 50;
 
 export function readRoomInvite(hash: string): Invite {
   const [roomId, key, extra] = hash.replace(/^#room=/, '').split('.');
@@ -65,6 +69,9 @@ export class LiveRoom {
   private previous: MxrScene | undefined;
   private closed = false;
   private readonly connectTimer: number;
+  private readonly pendingLiveParams = new Map<string, { nodeId: string; paramId: string; value: number }>();
+  private liveParamTimer: number | undefined;
+  private lastLiveFlushMs = 0;
 
   constructor(
     readonly inviteUrl: URL,
@@ -98,7 +105,7 @@ export class LiveRoom {
           this.history = createRoomHistory(this.doc);
           window.clearTimeout(this.connectTimer);
           this.doc.on('update', (change: Uint8Array, origin: unknown) => {
-            if ((origin !== LOCAL_SCENE_ORIGIN && origin !== this.history) ||
+            if ((origin !== LOCAL_SCENE_ORIGIN && origin !== LIVE_PARAM_ORIGIN && origin !== this.history) ||
                 this.socket.readyState !== WebSocket.OPEN) return;
             const frame = roomUpdateFrame(change);
             if (frame.byteLength > MAX_ROOM_UPDATE_BYTES) {
@@ -130,10 +137,52 @@ export class LiveRoom {
     });
   }
 
+  /**
+   * Streams in-flight knob/fader/spatial parameter edits asynchronously (throttled ~20 Hz)
+   * so remote peers see live movement before mouse-up / trigger-release.
+   */
+  publishLiveParam(nodeId: string, paramId: string, value: number): void {
+    if (!this.doc || this.socket.readyState !== WebSocket.OPEN || !Number.isFinite(value)) return;
+    this.pendingLiveParams.set(`${nodeId}:${paramId}`, { nodeId, paramId, value });
+    const now = performance.now();
+    const elapsed = now - this.lastLiveFlushMs;
+    if (elapsed >= LIVE_PARAM_FLUSH_INTERVAL_MS) {
+      this.flushLiveParams();
+    } else if (this.liveParamTimer === undefined) {
+      this.liveParamTimer = window.setTimeout(() => {
+        this.liveParamTimer = undefined;
+        this.flushLiveParams();
+      }, LIVE_PARAM_FLUSH_INTERVAL_MS - elapsed);
+    }
+  }
+
+  private flushLiveParams(): void {
+    if (this.liveParamTimer !== undefined) {
+      window.clearTimeout(this.liveParamTimer);
+      this.liveParamTimer = undefined;
+    }
+    if (!this.doc || this.socket.readyState !== WebSocket.OPEN || this.pendingLiveParams.size === 0) {
+      this.pendingLiveParams.clear();
+      return;
+    }
+    this.lastLiveFlushMs = performance.now();
+    const batch = Array.from(this.pendingLiveParams.values());
+    this.pendingLiveParams.clear();
+    for (const item of batch) {
+      writeLiveParam(this.doc, item.nodeId, item.paramId, item.value);
+    }
+  }
+
   publish(next: MxrScene): void {
     if (!this.doc || !this.previous || this.socket.readyState !== WebSocket.OPEN) return;
+    if (this.liveParamTimer !== undefined) {
+      window.clearTimeout(this.liveParamTimer);
+      this.liveParamTimer = undefined;
+    }
+    this.pendingLiveParams.clear();
     parseSharedScene(JSON.stringify(next));
     writeSceneChanges(this.doc, this.previous, next);
+    this.history?.stopCapturing();
     this.previous = structuredClone(next);
   }
 
@@ -154,6 +203,11 @@ export class LiveRoom {
   close(): void {
     this.closed = true;
     window.clearTimeout(this.connectTimer);
+    if (this.liveParamTimer !== undefined) {
+      window.clearTimeout(this.liveParamTimer);
+      this.liveParamTimer = undefined;
+    }
+    this.pendingLiveParams.clear();
     this.history?.destroy();
     this.history = undefined;
     this.doc?.destroy();

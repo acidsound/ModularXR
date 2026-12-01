@@ -8,9 +8,10 @@
 namespace {
 
 struct MatrixMixerState {
-    float row_mix[4]{0.75f, 0.55f, 0.55f, 0.55f};
+    float row_norm[4]{0.78f, 0.65f, 0.60f, 0.60f};
+    float row_mix[4]{0.78f, 0.65f, 0.60f, 0.60f};
     float cross_tilt = 0.0f;
-    bool bipolar = true;
+    bool bipolar = false;
 };
 
 const MxPortSpec kPorts[] = {
@@ -30,7 +31,7 @@ const MxParamSpec kParams[] = {
     {"row3_mix", "ROW C", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.60f, 0u, 36.0f, 28.0f, 118.0f},
     {"row4_mix", "ROW D", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.60f, 0u, 36.0f, 96.0f, 118.0f},
     {"cross_tilt", "CROSS", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.5f, 0u, 48.0f, 158.0f, 156.0f},
-    {"bipolar_mode", "BIPOLAR", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 1.0f, 2u, 22.0f, 158.0f, 102.0f}
+    {"bipolar_mode", "BIPOLAR", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 22.0f, 158.0f, 102.0f}
 };
 
 void* create_fn(double) { return new MatrixMixerState(); }
@@ -40,9 +41,17 @@ void reset_fn(void*) {}
 void set_param_fn(void* inst, uint32_t idx, float norm) {
     auto* st = static_cast<MatrixMixerState*>(inst);
     const float n = mx::clampf(norm, 0.0f, 1.0f);
-    if (idx < 4u) st->row_mix[idx] = st->bipolar ? (n - 0.5f) * 2.0f : n;
-    else if (idx == 4u) st->cross_tilt = (n - 0.5f) * 2.0f;
-    else if (idx == 5u) st->bipolar = n >= 0.5f;
+    if (idx < 4u) {
+        st->row_norm[idx] = n;
+        st->row_mix[idx] = st->bipolar ? (n - 0.5f) * 2.0f : n;
+    } else if (idx == 4u) {
+        st->cross_tilt = (n - 0.5f) * 2.0f;
+    } else if (idx == 5u) {
+        st->bipolar = n >= 0.5f;
+        for (uint32_t r = 0; r < 4u; ++r) {
+            st->row_mix[r] = st->bipolar ? (st->row_norm[r] - 0.5f) * 2.0f : st->row_norm[r];
+        }
+    }
 }
 
 void process_fn(

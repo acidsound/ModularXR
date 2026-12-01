@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PoseSmoother3D } from '../input/PoseSmoother.js';
 
 export interface ZeroGInputState {
   forward: number;
@@ -7,11 +8,15 @@ export interface ZeroGInputState {
   boost: boolean;
 }
 
+const MAX_GRAB_STEP_M = 0.25;
+
 export class ZeroGLocomotion {
   readonly rigGroup = new THREE.Group();
   readonly velocity = new THREE.Vector3();
   private worldGrabActive = false;
   private readonly lastGrabPos = new THREE.Vector3();
+  private readonly smoothedGrabPos = new THREE.Vector3();
+  private readonly grabSmoother = new PoseSmoother3D(6.0, 0.08);
   private readonly tmpDir = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
@@ -28,23 +33,28 @@ export class ZeroGLocomotion {
 
   beginWorldGrab(controllerWorldPos: THREE.Vector3): void {
     this.worldGrabActive = true;
+    this.grabSmoother.reset(controllerWorldPos);
     this.lastGrabPos.copy(controllerWorldPos);
     this.velocity.set(0, 0, 0);
   }
 
-  updateWorldGrab(controllerWorldPos: THREE.Vector3): void {
+  updateWorldGrab(controllerWorldPos: THREE.Vector3, dtSec = 1 / 72): void {
     if (!this.worldGrabActive) return;
-    const dx = this.lastGrabPos.x - controllerWorldPos.x;
-    const dy = this.lastGrabPos.y - controllerWorldPos.y;
-    const dz = this.lastGrabPos.z - controllerWorldPos.z;
-    this.rigGroup.position.x += dx;
-    this.rigGroup.position.y = Math.max(-1.4, Math.min(3.8, this.rigGroup.position.y + dy));
-    this.rigGroup.position.z += dz;
-    this.lastGrabPos.copy(controllerWorldPos);
+    this.grabSmoother.filterPosition(controllerWorldPos, dtSec, this.smoothedGrabPos);
+    const dx = this.lastGrabPos.x - this.smoothedGrabPos.x;
+    const dy = this.lastGrabPos.y - this.smoothedGrabPos.y;
+    const dz = this.lastGrabPos.z - this.smoothedGrabPos.z;
+    const stepLen = Math.hypot(dx, dy, dz);
+    const scale = stepLen > MAX_GRAB_STEP_M ? MAX_GRAB_STEP_M / stepLen : 1;
+    this.rigGroup.position.x += dx * scale;
+    this.rigGroup.position.y = Math.max(-1.4, Math.min(3.8, this.rigGroup.position.y + dy * scale));
+    this.rigGroup.position.z += dz * scale;
+    this.lastGrabPos.copy(this.smoothedGrabPos);
   }
 
   endWorldGrab(): void {
     this.worldGrabActive = false;
+    this.grabSmoother.reset();
   }
 
   setLookAngles(yaw: number, pitch: number): void {

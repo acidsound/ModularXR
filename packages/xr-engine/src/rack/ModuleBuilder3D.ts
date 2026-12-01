@@ -707,7 +707,7 @@ export class ModuleBuilder3D {
       const val = mod.params[p.id] ?? p.defaultNorm;
       const colHex = mod.controlColors?.[p.id] ?? mod.accentColor;
       const mixer = mod.typeId === 'MatrixMixer';
-      const isBipolar = mixer ? () => (mod.params.bipolar_mode ?? 1) >= 0.5 : undefined;
+      const isBipolar = mixer ? () => (mod.params.bipolar_mode ?? 0) >= 0.5 : undefined;
       const ctrl = this.mountFaderColumn(
         group,
         mod.id,
@@ -721,7 +721,14 @@ export class ModuleBuilder3D {
         val,
         colHex,
         p.defaultNorm,
-        isBipolar ? (n) => `${Math.round((isBipolar() ? (n - 0.5) * 2 : n) * 100)}%` : p.formatValue,
+        isBipolar
+          ? (n) =>
+              isBipolar()
+                ? `${Math.round((n - 0.5) * 200)}%`
+                : n <= 0.001
+                  ? '-∞ dB'
+                  : `${(20 * Math.log10(n)).toFixed(1)} dB`
+          : p.formatValue,
         isBipolar
       );
       this.controls.push(ctrl);
@@ -1370,7 +1377,7 @@ export class ModuleBuilder3D {
 
     const updateVisual = (norm: number) => {
       slider.position.y = FADER_SLOT_CENTER_Y + (norm - 0.5) * travel;
-      if (zeroMark) zeroMark.position.y = FADER_SLOT_CENTER_Y - (isBipolar?.() ? 0 : travel / 2);
+      if (zeroMark) zeroMark.position.y = FADER_SLOT_CENTER_Y + (isBipolar?.() ? 0 : travel / 2);
     };
     updateVisual(initial);
 

@@ -90,6 +90,11 @@ type WorkletInboundMessage =
       mode: 0 | 1 | 2;
     }
   | {
+      type: 'LOAD_SAMPLE';
+      nodeId: string;
+      samples: Float32Array;
+    }
+  | {
       type: 'EXPORT_MXR';
       requestId: number;
     };
@@ -188,6 +193,8 @@ class ModularAudioWorkletProcessor extends AudioWorkletProcessor {
         this.dsp.setMasterOutput(msg.nodeId, msg.portL, msg.portR);
       } else if (msg.type === 'SET_SEQ_LINK' && this.dsp) {
         this.dsp.setSeqLink(msg.fromNode, msg.toNode, msg.mode);
+      } else if (msg.type === 'LOAD_SAMPLE' && this.dsp) {
+        this.dsp.loadOneshotSample(msg.nodeId, msg.samples);
       } else if (msg.type === 'EXPORT_MXR' && this.dsp) {
         this.port.postMessage({
           type: 'MXR_EXPORTED',

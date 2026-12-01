@@ -14,6 +14,7 @@ export * from './ui/FocusAndTooltip3D.js';
 export * from './ui/LeftHandPalette3D.js';
 export * from './ui/ObjectContextMenu3D.js';
 export * from './ui/StageSystemMenu3D.js';
+export * from './ui/SampleBrowser3D.js';
 export * from './ui/SwatchPopout3D.js';
 export * from './ui/VirtualKeyboard3D.js';
 export * from './ModularXRStage.js';

@@ -50,6 +50,10 @@ export class ModularAudioHost {
     return this.audioCtx?.state === 'running';
   }
 
+  get context(): AudioContext | null {
+    return this.audioCtx;
+  }
+
   get feedbackSccCount(): number {
     return this.feedbackSccs;
   }
@@ -271,6 +275,36 @@ export class ModularAudioHost {
       toNode,
       mode
     });
+  }
+
+  loadOneshotSample(nodeId: string, samples: Float32Array): void {
+    const send = () => {
+      const copy = new Float32Array(samples);
+      this.workletNode?.port.postMessage(
+        { type: 'LOAD_SAMPLE', nodeId, samples: copy },
+        [copy.buffer]
+      );
+    };
+    if (this.workletNode) send();
+    else this.pendingRegistrations.push(send);
+  }
+
+  auditionSample(samples: Float32Array, sampleRate = 48000): void {
+    const ctx = this.audioCtx ?? (typeof AudioContext !== 'undefined' ? new AudioContext({ sampleRate }) : null);
+    if (!ctx) return;
+    if (!this.audioCtx) this.audioCtx = ctx;
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const buf = ctx.createBuffer(1, samples.length, sampleRate);
+    buf.getChannelData(0).set(samples);
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = 0.72;
+    src.buffer = buf;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
   }
 
   updateSpatialSpeakerPose(

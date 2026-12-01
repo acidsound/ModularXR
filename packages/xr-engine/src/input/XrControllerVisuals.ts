@@ -125,34 +125,75 @@ export class XrControllerVisual {
     this.stickGroup.visible = false;
     this.controllerGroup.add(this.stickGroup);
 
-    // 3. Direct-touch snapped pinch-hand visual (anchored to control world pose)
+    // 3. Stylized 3D pinch-hand visual (snapped onto grabbed dial/fader for both direct touch & raycast)
     const fingerGeom = makeLatheAlongNegZ([
-      [0.036, 0.004],
-      [0.022, 0.007],
-      [0.006, 0.0055],
-      [-0.002, 0.001]
+      [0.044, 0.0045],
+      [0.030, 0.0068],
+      [0.015, 0.0058],
+      [0.003, 0.0042],
+      [-0.003, 0.0010]
     ], 16);
 
-    const thumbFinger = new THREE.Mesh(fingerGeom, this.metalMat);
-    thumbFinger.position.set(-0.015, -0.006, 0.018);
-    thumbFinger.rotation.set(0.18, -0.34, 0);
+    const thumbGeom = makeLatheAlongNegZ([
+      [0.038, 0.0052],
+      [0.024, 0.0076],
+      [0.010, 0.0062],
+      [0.001, 0.0045],
+      [-0.003, 0.0012]
+    ], 16);
+
+    const thumbFinger = new THREE.Mesh(thumbGeom, this.metalMat);
+    thumbFinger.position.set(-0.016, -0.011, 0.020);
+    thumbFinger.rotation.set(0.28, -0.36, 0.15);
 
     const indexFinger = new THREE.Mesh(fingerGeom, this.metalMat);
-    indexFinger.position.set(0.015, 0.008, 0.018);
-    indexFinger.rotation.set(-0.22, 0.34, 0);
+    indexFinger.position.set(0.016, 0.010, 0.020);
+    indexFinger.rotation.set(-0.26, 0.34, -0.10);
 
-    const pinchHubGeom = makeLatheAlongNegZ([
-      [0.056, 0.002],
-      [0.048, 0.016],
-      [0.034, 0.017],
-      [0.028, 0.004]
+    // Curled middle & ring fingers for clear human hand silhouette in VR and 3rd-person broadcast
+    const curledFingerGeom = makeLatheAlongNegZ([
+      [0.036, 0.0042],
+      [0.024, 0.0060],
+      [0.012, 0.0050],
+      [0.004, 0.0032],
+      [0.000, 0.0008]
+    ], 14);
+    const middleFinger = new THREE.Mesh(curledFingerGeom, this.bodyMat);
+    middleFinger.position.set(0.024, -0.003, 0.032);
+    middleFinger.rotation.set(-0.55, 0.42, -0.18);
+
+    const ringFinger = new THREE.Mesh(curledFingerGeom, this.bodyMat);
+    ringFinger.position.set(0.021, -0.016, 0.038);
+    ringFinger.rotation.set(-0.72, 0.38, -0.25);
+    ringFinger.scale.set(0.88, 0.88, 0.88);
+
+    // Contoured palm & illuminated wrist cuff
+    const palmGeom = makeLatheAlongNegZ([
+      [0.082, 0.003],
+      [0.074, 0.017],
+      [0.056, 0.022],
+      [0.042, 0.019],
+      [0.034, 0.006]
     ], 20);
-    const pinchHub = new THREE.Mesh(pinchHubGeom, this.bodyMat);
+    const palmMesh = new THREE.Mesh(palmGeom, this.bodyMat);
+    palmMesh.scale.set(1.18, 0.72, 1.0);
+    palmMesh.position.set(0.004, -0.004, 0.006);
 
-    const pinchRing = new THREE.Mesh(new THREE.RingGeometry(0.015, 0.020, 28), this.accentMat);
-    pinchRing.position.set(0, 0, 0.016);
+    const wristCuff = new THREE.Mesh(
+      makeLatheAlongNegZ([
+        [0.084, 0.0175],
+        [0.076, 0.0185],
+        [0.070, 0.0172]
+      ], 24),
+      this.accentMat
+    );
+    wristCuff.scale.set(1.12, 0.78, 1.0);
+    wristCuff.position.set(0.004, -0.004, 0.006);
 
-    this.pinchGroup.add(thumbFinger, indexFinger, pinchHub, pinchRing);
+    const pinchRing = new THREE.Mesh(new THREE.RingGeometry(0.016, 0.0205, 28), this.accentMat);
+    pinchRing.position.set(0, 0, 0.015);
+
+    this.pinchGroup.add(thumbFinger, indexFinger, middleFinger, ringFinger, palmMesh, wristCuff, pinchRing);
   }
 
   get currentMode(): XrControllerMode {
@@ -171,6 +212,10 @@ export class XrControllerVisual {
     this.wandGroup.visible = mode === 'ray';
     this.stickGroup.visible = mode === 'drumstick';
     this.pinchGroup.visible = mode === 'direct_pinch';
+  }
+
+  setPinchVisible(visible: boolean): void {
+    this.pinchGroup.visible = visible;
   }
 
   getDrumstickTipWorldPosition(out: THREE.Vector3): THREE.Vector3 {

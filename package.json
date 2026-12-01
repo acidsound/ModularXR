@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@10.0.0",
+  "packageManager": "pnpm@12.25.1",
   "scripts": {
     "build:assets": "python3 tools/asset-forge/generate_kit.py",
     "build:native": "cmake -S packages/dsp-core -B packages/dsp-core/build-native -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build packages/dsp-core/build-native",
@@ -16,10 +16,5 @@
   "devDependencies": {
     "typescript": "^5.7.2",
     "vitest": "^3.0.4"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
   }
 }

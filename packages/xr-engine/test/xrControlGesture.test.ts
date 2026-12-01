@@ -51,7 +51,7 @@ describe('XR control targeting and gestures', () => {
     ray.origin.y += 0.2;
     expect(gesture.sample(ray, orientation)).toBeCloseTo(0.5);
     const roll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI / 4);
-    expect(gesture.sample(ray, orientation.clone().multiply(roll))).toBeCloseTo(2 / 3);
+    expect(gesture.sample(ray, orientation.clone().multiply(roll))).toBeCloseTo(5 / 6);
     expect(gesture.sample(ray, orientation)).toBeCloseTo(0.5);
   });
 
@@ -61,18 +61,18 @@ describe('XR control targeting and gestures', () => {
     const frame = fader.xr!.frame;
     frame.rotation.z = 0.4;
     const distance = near ? 0.035 : 0.7;
-    const ray = new THREE.Ray(new THREE.Vector3(0, 0, distance), forward);
+    const ray = new THREE.Ray(new THREE.Vector3(0, 0, distance), forward.clone());
     const faderGesture = new XrControlGesture({ control: fader, near, point: new THREE.Vector3() }, ray, identity);
     const dialGesture = new XrControlGesture({ control: dial, near: false, point: new THREE.Vector3() }, ray, identity);
     const roll = new THREE.Quaternion().setFromAxisAngle(forward, Math.PI / 4);
 
-    if (near) {
-      ray.origin.copy(frame.localToWorld(new THREE.Vector3(0, 0.0145, distance)));
-    } else {
-      ray.direction.copy(frame.localToWorld(new THREE.Vector3(0, 0.0145, 0))).sub(ray.origin).normalize();
-    }
+    // Both near-touch and raycast modes track controller origin's local Y 1:1 (immune to wrist-pitch lever arm)
+    ray.direction.set(0, 0.25, -1).normalize();
+    expect(faderGesture.sample(ray, identity)).toBeCloseTo(0.5);
+
+    ray.origin.copy(frame.localToWorld(new THREE.Vector3(0, 0.0145, distance)));
     expect(faderGesture.sample(ray, identity)).toBeCloseTo(0.75);
-    expect(dialGesture.sample(ray, roll)).toBeCloseTo(2 / 3);
+    expect(dialGesture.sample(ray, roll)).toBeCloseTo(5 / 6);
 
     fader.value = 0.5;
     faderGesture.rebaseValue();

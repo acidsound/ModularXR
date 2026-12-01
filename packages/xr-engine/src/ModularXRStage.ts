@@ -605,8 +605,10 @@ export class ModularXRStage {
             this.showXrControlGlow(i, hit.control, true);
             if (hit.near) {
               this.setXrControllerMode(i, 'direct_pinch');
-              this.updateDirectPinchVisual(i, hit.control);
+            } else {
+              this.xrControllerVisuals[i]?.setPinchVisible(true);
             }
+            this.updateDirectPinchVisual(i, hit.control);
           }
           return;
         }
@@ -714,6 +716,8 @@ export class ModularXRStage {
     this.showXrControlGlow(index, null, false);
     if (this.xrControllerModes[index] === 'direct_pinch') {
       this.setXrControllerMode(index, 'ray');
+    } else {
+      this.xrControllerVisuals[index]?.setPinchVisible(false);
     }
     if (!this.xrGestures.some(Boolean)) this.finishXrControlHistory();
   }
@@ -750,9 +754,7 @@ export class ModularXRStage {
     const gesture = this.xrGestures[index];
     if (gesture) {
       this.applyXrControlValue(gesture.control, gesture.sample(this.raycaster.ray, this.getXrControlRotation(index)));
-      if (gesture.near) {
-        this.updateDirectPinchVisual(index, gesture.control);
-      }
+      this.updateDirectPinchVisual(index, gesture.control);
       return gesture.control;
     }
     const target = this.findXrControl(index)?.control;

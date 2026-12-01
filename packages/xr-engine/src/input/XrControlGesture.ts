@@ -4,6 +4,7 @@ import type { InteractiveControl3D } from '../rack/ModuleBuilder3D.js';
 const TOUCH_REACH_M = 0.035;
 const TOUCH_MARGIN_M = 0.012;
 const DIAL_TRAVEL_RAD = Math.PI * 1.5;
+const DIAL_ROTATION_GAIN = 2.0; // 2x speed: 135 deg wrist twist covers full 270 deg dial sweep
 
 export interface XrControlHit {
   control: InteractiveControl3D;
@@ -70,9 +71,6 @@ export class XrControlGesture {
   private readonly previousRotation = new THREE.Quaternion();
   private readonly rotation = new THREE.Quaternion();
   private readonly delta = new THREE.Quaternion();
-  private readonly localRay = new THREE.Ray();
-  private readonly localPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1));
-  private readonly inverseFrame = new THREE.Matrix4();
   private readonly point = new THREE.Vector3();
 
   constructor(
@@ -83,11 +81,9 @@ export class XrControlGesture {
     this.control = hit.control;
     this.rawValue = this.control.value;
     this.near = hit.near;
-    const xr = this.control.xr!;
     if (this.control.kind === 'dial') {
       this.readLocalRotation(orientation, this.previousRotation);
     } else {
-      this.localPlane.constant = -xr.frame.worldToLocal(this.point.copy(hit.point)).z;
       this.previousY = this.readFaderY(ray);
     }
   }
@@ -96,16 +92,12 @@ export class XrControlGesture {
     this.control.xr!.frame.getWorldQuaternion(out).invert().multiply(orientation);
   }
 
-  private readFaderY(ray: THREE.Ray): number | null {
+  private readFaderY(ray: THREE.Ray): number {
+    // Track controller origin's local Y translation for pure 1:1 physical hand travel
+    // in both near-touch and raycast modes (zero wrist-pitch lever-arm amplification).
     const frame = this.control.xr!.frame;
-    if (this.near) {
-      return frame.worldToLocal(ray.at(TOUCH_REACH_M, this.point)).y;
-    }
     frame.updateWorldMatrix(true, false);
-    this.localRay.copy(ray).applyMatrix4(this.inverseFrame.copy(frame.matrixWorld).invert());
-    // A ray approaching parallel to the faceplate cannot supply a stable slider position.
-    if (this.localRay.direction.z >= -0.08) return null;
-    return this.localRay.intersectPlane(this.localPlane, this.point)?.y ?? null;
+    return frame.worldToLocal(this.point.copy(ray.origin)).y;
   }
 
   rebaseValue(): void {
@@ -122,7 +114,7 @@ export class XrControlGesture {
       const sign = this.delta.w < 0 ? -1 : 1;
       const z = this.delta.z * sign;
       const w = this.delta.w * sign;
-      if (Math.hypot(z, w) > 1e-6) change = -2 * Math.atan2(z, w) / DIAL_TRAVEL_RAD;
+      if (Math.hypot(z, w) > 1e-6) change = (-2 * Math.atan2(z, w) * DIAL_ROTATION_GAIN) / DIAL_TRAVEL_RAD;
     } else {
       const y = this.readFaderY(ray);
       if (y !== null && this.previousY !== null) change = (y - this.previousY) / this.control.xr!.travel!;

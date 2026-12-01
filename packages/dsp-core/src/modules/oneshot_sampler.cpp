@@ -161,7 +161,11 @@ const MxModuleVTable* get_oneshot_sampler_vtable() { return &kVTable; }
 
 void oneshot_sampler_load_pcm(void* instance, const float* samples, uint32_t length) {
     auto* st = static_cast<OneshotSamplerState*>(instance);
-    if (!st || !samples || length == 0u) return;
+    if (!st) return;
+    if (!samples || length == 0u) {
+        st->custom_pcm.clear();
+        return;
+    }
     st->custom_pcm.assign(samples, samples + length);
     st->bank = 3;
 }

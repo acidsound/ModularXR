@@ -5,6 +5,8 @@ import {
   OneEuroFilter1D,
   PercStrikeDetector,
   PoseSmoother3D,
+  ObjectContextMenu3D,
+  SampleBrowser3D,
   StageSystemMenu3D,
   SwatchPopout3D,
   XrControllerVisual,
@@ -169,5 +171,39 @@ describe('Issue #4: MatrixMixer unipolar -inf to 0 dB default with optional bipo
     const scene = createDefaultStudioStageScene();
     const mix = scene.modules.find((m) => m.typeId === 'MatrixMixer')!;
     expect(mix.params.bipolar_mode).toBe(0.0);
+  });
+});
+
+describe('Issue #5: XR-first 3D Sample Browser & OneshotSampler context entry', () => {
+  it('filters samples by category, steps categories/pages, and toggles auto-preview', () => {
+    const browser = new SampleBrowser3D();
+    browser.setCatalog(
+      [
+        { id: '1', label: 'BD 01', packTitle: 'DIRT', sourceUri: 'github:a/b#bd:0', category: 'kick', peaks: [0.9, 0.2] },
+        { id: '2', label: 'SD 01', packTitle: 'DIRT', sourceUri: 'github:a/b#sd:0', category: 'snare', peaks: [0.8, 0.4] }
+      ],
+      []
+    );
+    browser.openFor('kick_1', null);
+    expect(browser.isOpen).toBe(true);
+    expect(browser.currentCategory).toBe('kick');
+    expect(browser.filteredItems).toHaveLength(1);
+
+    browser.stepCategory(1);
+    expect(browser.currentCategory).toBe('snare');
+    expect(browser.filteredItems[0]?.label).toBe('SD 01');
+
+    expect(browser.isAutoPreviewEnabled).toBe(true);
+    expect(browser.toggleAutoPreview()).toBe(false);
+    browser.dispose();
+  });
+
+  it('enables LOAD SAMPLE in ObjectContextMenu3D only for OneshotSampler modules', () => {
+    const menu = new ObjectContextMenu3D();
+    menu.openFor({ kind: 'module', id: 'kick_1', label: 'SAMPLER', moduleTypeId: 'OneshotSampler' });
+    expect(menu.isActionEnabled('load_sample')).toBe(true);
+
+    menu.openFor({ kind: 'module', id: 'vco_1', label: 'VCO', moduleTypeId: 'DualVCO' });
+    expect(menu.isActionEnabled('load_sample')).toBe(false);
   });
 });

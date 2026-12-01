@@ -407,6 +407,7 @@ export class ModuleBuilder3D {
   readonly rackBodyMeshes: THREE.Object3D[] = [];
   readonly movableModules = new Map<string, MovableModule3D>();
   readonly moduleGrabMeshes: THREE.Object3D[] = [];
+  readonly samplerTriggerMeshes: THREE.Mesh[] = [];
   readonly speakers: Array<{ nodeId: string; cone: THREE.Object3D; root: THREE.Object3D }> = [];
   readonly seqNodes: Array<{ nodeId: string; nodeIndex: number; lastActiveStep: number }> = [];
   readonly vuLadders: Array<{
@@ -489,6 +490,7 @@ export class ModuleBuilder3D {
     this.rackBodyMeshes.length = 0;
     this.movableModules.clear();
     this.moduleGrabMeshes.length = 0;
+    this.samplerTriggerMeshes.length = 0;
     this.speakers.length = 0;
     this.seqNodes.length = 0;
     this.vuLadders.length = 0;
@@ -804,6 +806,24 @@ export class ModuleBuilder3D {
     }
 
     // Center VU ladder in dedicated gap between left/right dial columns on StereoDelayReverb
+    if (mod.typeId === 'OneshotSampler') {
+      const sampleTag = mod.sampleSource
+        ? (mod.sampleSource.split('#')[1] ?? mod.sampleSource.split('/').pop() ?? 'SAMPLE').toUpperCase().slice(0, 14)
+        : (['KICK', 'SNARE', 'HAT', 'CHORD'][Math.round((mod.params.bank ?? 0) * 3)] ?? 'KICK');
+      const pill = createOperationalLabelMesh(
+        `▸ ${sampleTag}`,
+        darkInk,
+        Math.min(0.118, panelW * 0.84),
+        0.015,
+        this.activeSkinId === 'neon_preview',
+        true
+      );
+      pill.position.set(0, this.rowHeightM * 0.5 - 0.030, 0.0062);
+      pill.userData = { samplerBrowserNodeId: mod.id };
+      group.add(pill);
+      this.samplerTriggerMeshes.push(pill);
+    }
+
     if (mod.typeId === 'StereoDelayReverb') {
       this.mountVuLadder(group, 0.0, 0.038, 0.0044, 0.42);
     }

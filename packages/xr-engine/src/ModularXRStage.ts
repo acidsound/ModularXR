@@ -62,6 +62,7 @@ import {
   StageSystemMenu3D,
   type SavedSceneSlotSummary
 } from './ui/StageSystemMenu3D.js';
+import { SampleBrowser3D, type SampleBrowserCardData } from './ui/SampleBrowser3D.js';
 import { SwatchPopout3D } from './ui/SwatchPopout3D.js';
 import { VirtualKeyboard3D } from './ui/VirtualKeyboard3D.js';
 
@@ -106,6 +107,10 @@ export interface StageCallbacks {
   onCableVisibilityChange?: (mode: CableVisibilityMode) => void;
   onMorph3D?: (x: number, y: number, z: number) => void;
   onStatusReadout?: (text: string) => void;
+  onOpenSampleBrowser?: (nodeId: string) => void;
+  onAuditionSample?: (item: SampleBrowserCardData) => void;
+  onSelectSample?: (nodeId: string, item: SampleBrowserCardData) => void;
+  onAddSampleRepo?: (rawHandle: string) => void;
   onSceneMutated?: () => void;
 }
 
@@ -156,6 +161,10 @@ export class ModularXRStage {
   readonly systemMenu3D = new StageSystemMenu3D();
   readonly keyboard3D = new VirtualKeyboard3D();
   readonly swatchPopout3D = new SwatchPopout3D();
+  readonly sampleBrowser3D = new SampleBrowser3D();
+  private sampleHoverCard: SampleBrowserCardData | null = null;
+  private sampleHoverStartMs = 0;
+  private sampleAuditionedId: string | null = null;
   readonly history = new UndoRedoManager(100);
 
   private currentScene: MxrScene | null = null;
@@ -318,7 +327,7 @@ export class ModularXRStage {
       this.keyboard3D.group
     );
 
-    this.scene.add(this.swatchPopout3D.group);
+    this.scene.add(this.swatchPopout3D.group, this.sampleBrowser3D.group);
 
     this.setupLighting();
     this.bindInputHandlers();
@@ -667,7 +676,7 @@ export class ModularXRStage {
     const source = this.xrGripInputSources[index];
     if (!source?.gamepad || source.hand || !this.xrControllers[index]?.visible ||
         this.xrControllerModes[index] === 'drumstick' ||
-        this.paintMode || this.keyboard3D.isOpen || this.contextMenu3D.isOpen || this.systemMenu3D.isOpen ||
+        this.paintMode || this.keyboard3D.isOpen || this.contextMenu3D.isOpen || this.systemMenu3D.isOpen || this.sampleBrowser3D.isOpen ||
         this.activeCableOp || this.xrMovingRackId || this.xrMovingModuleId || this.xrLocomotionGrab) return null;
     if (this.palette3D.isOpen &&
         (this.raycaster.intersectObjects(this.palette3D.navMeshes, false).length ||
@@ -1134,7 +1143,8 @@ export class ModularXRStage {
     this.setSelectedEntity({
       kind: 'module',
       id: mod.id,
-      label: mod.title ?? desc?.title ?? mod.id
+      label: mod.title ?? desc?.title ?? mod.id,
+      moduleTypeId: mod.typeId
     });
   }
 
@@ -1172,7 +1182,7 @@ export class ModularXRStage {
       const ctrl = this.builder.controlsByKey.get(String(ctrlHits[0]!.object.userData.controlKey ?? ''));
       if (ctrl) {
         const mod = this.currentScene.modules.find((m) => m.id === ctrl.nodeId);
-        if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id };
+        if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id, moduleTypeId: mod.typeId };
       }
     }
 
@@ -1180,7 +1190,7 @@ export class ModularXRStage {
     if (mHits.length > 0) {
       const mid = String(mHits[0]!.object.userData.moduleGrabId ?? '');
       const mod = this.currentScene.modules.find((m) => m.id === mid);
-      if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id };
+      if (mod) return { kind: 'module', id: mod.id, label: mod.title ?? getModuleDescriptor(mod.typeId)?.title ?? mod.id, moduleTypeId: mod.typeId };
     }
 
     const rackHit = this.findRackHit();
@@ -1276,10 +1286,35 @@ export class ModularXRStage {
     group.quaternion.copy(this.tmpQuat);
   }
 
+  openSampleBrowserFor(nodeId: string): void {
+    if (!this.currentScene) return;
+    const mod = this.currentScene.modules.find((m) => m.id === nodeId && m.typeId === 'OneshotSampler');
+    if (!mod) return;
+    this.contextMenu3D.close();
+    this.systemMenu3D.close();
+    this.keyboard3D.close();
+    this.sampleHoverCard = null;
+    this.sampleAuditionedId = null;
+    this.sampleBrowser3D.openFor(nodeId, mod.sampleSource ?? null);
+    this.positionOverlayBillboard(
+      this.sampleBrowser3D.group,
+      0,
+      0.02,
+      this.renderer.xr.isPresenting ? -0.66 : -0.76
+    );
+    this.callbacks.onOpenSampleBrowser?.(nodeId);
+    this.callbacks.onStatusReadout?.(`SAMPLE BROWSER: ${nodeId.toUpperCase()}`);
+  }
+
   private executeContextMenuAction(action: ContextMenuAction): void {
     const target = this.contextMenu3D.currentTarget;
     this.contextMenu3D.close();
     if (!target || !this.currentScene || action === 'close') return;
+
+    if (action === 'load_sample') {
+      this.openSampleBrowserFor(target.id);
+      return;
+    }
 
     if (action === 'rename') {
       if (target.kind === 'cable') return;
@@ -2043,6 +2078,29 @@ export class ModularXRStage {
       }
     }
 
+    if (this.sampleBrowser3D.isOpen) {
+      const catHits = this.raycaster.intersectObjects(this.sampleBrowser3D.categoryMeshes, false);
+      const navHits = this.raycaster.intersectObjects(this.sampleBrowser3D.navMeshes, false);
+      const cardHits = this.raycaster.intersectObjects(this.sampleBrowser3D.cardMeshes, false);
+      const cat = catHits[0] ? this.sampleBrowser3D.getCategoryByObject(catHits[0].object) : null;
+      const nav = navHits[0] ? this.sampleBrowser3D.getNavActionByObject(navHits[0].object) : null;
+      const card = cardHits[0] ? this.sampleBrowser3D.getCardByObject(cardHits[0].object) : null;
+      this.sampleBrowser3D.setHoveredCategory(cat);
+      this.sampleBrowser3D.setHoveredNav(nav);
+      this.sampleBrowser3D.setHoveredCard(card);
+      if (card) {
+        if (this.sampleHoverCard?.id !== card.id) {
+          this.sampleHoverCard = card;
+          this.sampleHoverStartMs = performance.now();
+          this.sampleAuditionedId = null;
+        }
+      } else {
+        this.sampleHoverCard = null;
+      }
+      this.focusHud.hide();
+      return;
+    }
+
     if (this.systemMenu3D.isOpen) {
       const sHits = this.raycaster.intersectObjects(this.systemMenu3D.buttonMeshes, false);
       this.systemMenu3D.setHoveredByObject(sHits[0]?.object ?? null);
@@ -2122,6 +2180,22 @@ export class ModularXRStage {
           `${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${String(pad.step + 1).padStart(2, '0')}`,
           STEP_STATES[pad.state] ?? 'OFF',
           pad.rowColor,
+          false
+        );
+        return;
+      }
+    }
+
+    const samplerPillHits = this.raycaster.intersectObjects(this.builder.samplerTriggerMeshes, false);
+    if (samplerPillHits.length > 0) {
+      const sid = String(samplerPillHits[0]!.object.userData.samplerBrowserNodeId ?? '');
+      if (sid) {
+        this.focusHud.showOnTarget(
+          samplerPillHits[0]!.object,
+          this.camera,
+          `${sid.toUpperCase()} · SAMPLES`,
+          'CLICK TO BROWSE & AUDITION',
+          '#FFB020',
           false
         );
         return;
@@ -2238,6 +2312,63 @@ export class ModularXRStage {
         }
         return true;
       }
+    }
+
+    // 2a. 3D Sample Browser
+    if (this.sampleBrowser3D.isOpen) {
+      const catHits = this.raycaster.intersectObjects(this.sampleBrowser3D.categoryMeshes, false);
+      const cat = catHits[0] ? this.sampleBrowser3D.getCategoryByObject(catHits[0].object) : null;
+      if (cat) {
+        this.sampleBrowser3D.setCategory(cat);
+        return true;
+      }
+      const navHits = this.raycaster.intersectObjects(this.sampleBrowser3D.navMeshes, false);
+      const nav = navHits[0] ? this.sampleBrowser3D.getNavActionByObject(navHits[0].object) : null;
+      if (nav) {
+        if (nav === 'prev') this.sampleBrowser3D.stepPage(-1);
+        else if (nav === 'next') this.sampleBrowser3D.stepPage(1);
+        else if (nav === 'toggle_preview') {
+          const on = this.sampleBrowser3D.toggleAutoPreview();
+          this.sampleBrowser3D.setStatusText(on ? 'AUTO-PREVIEW: ON (HOVER TO HEAR)' : 'AUTO-PREVIEW: OFF');
+        } else if (nav === 'add_github') {
+          const targetId = this.sampleBrowser3D.currentTargetNodeId;
+          this.sampleBrowser3D.close();
+          this.positionOverlayBillboard(this.keyboard3D.group, 0, -0.02, -0.64);
+          this.keyboard3D.open(
+            'GITHUB SAMPLE REPO (USER/REPO)',
+            'TIDALCYCLES/DIRT-SAMPLES',
+            (val) => {
+              const handle = val.toLowerCase().startsWith('github:') || val.toLowerCase().startsWith('https://')
+                ? val.toLowerCase()
+                : `github:${val.toLowerCase()}`;
+              this.callbacks.onAddSampleRepo?.(handle);
+              if (targetId) this.openSampleBrowserFor(targetId);
+            },
+            () => {
+              if (targetId) this.openSampleBrowserFor(targetId);
+            }
+          );
+        } else {
+          this.sampleBrowser3D.close();
+        }
+        return true;
+      }
+      const cardHits = this.raycaster.intersectObjects(this.sampleBrowser3D.cardMeshes, false);
+      const card = cardHits[0] ? this.sampleBrowser3D.getCardByObject(cardHits[0].object) : null;
+      if (card) {
+        const targetId = this.sampleBrowser3D.currentTargetNodeId;
+        if (targetId) {
+          this.sampleBrowser3D.setActiveSourceUri(card.sourceUri);
+          this.callbacks.onSelectSample?.(targetId, card);
+          this.sampleBrowser3D.setStatusText(`LOADED: ${card.label}`);
+        }
+        return true;
+      }
+      const overBack = this.raycaster.intersectObject(this.sampleBrowser3D.backPlate, false);
+      if (overBack.length === 0) {
+        this.sampleBrowser3D.close();
+      }
+      return true;
     }
 
     // 2b. Stage System Menu (SAVE / LOAD / NEW EMPTY / PANIC / PHASE 4 SHARE & BROADCAST)
@@ -2512,6 +2643,16 @@ export class ModularXRStage {
         this.callbacks.onStatusReadout?.(
           `${pad.nodeId} ${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${pad.step + 1} -> ${STEP_STATES[nextState]}`
         );
+        return true;
+      }
+    }
+
+    // 6.5. OneshotSampler One-Tap Sample Readout Strip
+    const samplerPillHits = this.raycaster.intersectObjects(this.builder.samplerTriggerMeshes, false);
+    if (samplerPillHits.length > 0) {
+      const sid = String(samplerPillHits[0]!.object.userData.samplerBrowserNodeId ?? '');
+      if (sid) {
+        this.openSampleBrowserFor(sid);
         return true;
       }
     }
@@ -2970,6 +3111,14 @@ export class ModularXRStage {
       'wheel',
       (e) => {
         e.preventDefault();
+        if (this.sampleBrowser3D.isOpen) {
+          this.setRayFromPointer(e);
+          const overBrowser = this.raycaster.intersectObject(this.sampleBrowser3D.backPlate, false);
+          if (overBrowser.length > 0) {
+            this.sampleBrowser3D.stepPage(e.deltaY > 0 ? 1 : -1);
+            return;
+          }
+        }
         // Scroll over open Hardware Palette flips pages cleanly on desktop!
         if (this.palette3D.isOpen) {
           this.setRayFromPointer(e);
@@ -3083,6 +3232,10 @@ export class ModularXRStage {
         }
         if (this.contextMenu3D.isOpen) {
           this.contextMenu3D.close();
+          return;
+        }
+        if (this.sampleBrowser3D.isOpen) {
+          this.sampleBrowser3D.close();
           return;
         }
         if (this.systemMenu3D.isOpen) {
@@ -3277,16 +3430,31 @@ export class ModularXRStage {
       const rightStickX = rightSrc?.gamepad?.axes[2] ?? 0;
       if (Math.abs(rightStickX) > 0.65) {
         if (!this.xrRightStickLatched) {
-          this.cyclePaintSwatch(rightStickX > 0 ? 1 : -1);
+          if (this.sampleBrowser3D.isOpen) {
+            this.sampleBrowser3D.stepPage(rightStickX > 0 ? 1 : -1);
+          } else {
+            this.cyclePaintSwatch(rightStickX > 0 ? 1 : -1);
+          }
           this.xrRightStickLatched = true;
         }
       } else {
         this.xrRightStickLatched = false;
       }
 
-      // Right Controller Thumbstick Y: Push Up -> Drumstick Mode, Pull Down -> Control Ray Mode
+      // Right Controller Thumbstick Y:
+      // - When Sample Browser is open: Up/Down steps categories
+      // - Otherwise: Push Up -> Drumstick Mode, Pull Down -> Control Ray Mode
       const rightStickY = rightSrc?.gamepad?.axes[3] ?? 0;
-      if (rightStickY < -0.65) {
+      if (this.sampleBrowser3D.isOpen) {
+        if (Math.abs(rightStickY) > 0.65) {
+          if (!this.xrRightStickYLatched) {
+            this.sampleBrowser3D.stepCategory(rightStickY > 0 ? 1 : -1);
+            this.xrRightStickYLatched = true;
+          }
+        } else {
+          this.xrRightStickYLatched = false;
+        }
+      } else if (rightStickY < -0.65) {
         if (!this.xrRightStickYLatched && this.xrControllerModes[rightIdx] !== 'drumstick') {
           this.releaseXrControl(rightIdx);
           if (this.activeCableOp?.xrControllerIndex === rightIdx) this.cancelActiveCableOp();
@@ -3470,9 +3638,24 @@ export class ModularXRStage {
       if (this.systemMenu3D.isOpen) {
         this.positionSystemMenu();
       }
+      if (this.sampleBrowser3D.isOpen) {
+        this.positionOverlayBillboard(this.sampleBrowser3D.group, 0.0, 0.02, -0.76);
+      }
       if (this.keyboard3D.isOpen) {
         this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
       }
+    }
+
+    // Hover-dwell instant audio preview (180ms) inside 3D Sample Browser
+    if (
+      this.sampleBrowser3D.isOpen &&
+      this.sampleBrowser3D.isAutoPreviewEnabled &&
+      this.sampleHoverCard &&
+      this.sampleAuditionedId !== this.sampleHoverCard.id &&
+      nowMs - this.sampleHoverStartMs >= 180
+    ) {
+      this.sampleAuditionedId = this.sampleHoverCard.id;
+      this.callbacks.onAuditionSample?.(this.sampleHoverCard);
     }
 
     if (this.callbacks.onSpatialPoseFrame) {
@@ -3523,6 +3706,7 @@ export class ModularXRStage {
       visual.dispose();
     }
     this.swatchPopout3D.dispose();
+    this.sampleBrowser3D.dispose();
     this.palettePreview?.dispose();
     this.envTex?.dispose();
     this.renderer.dispose();

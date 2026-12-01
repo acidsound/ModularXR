@@ -81,6 +81,7 @@ const strafeRightBtn = document.getElementById('strafe-right-btn') as HTMLButton
 
 const host = new ModularAudioHost();
 const sampleLoader = new SamplePackLoader();
+let auditionSeq = 0;
 let scene: MxrScene = createDefaultStudioStageScene();
 
 const faustCompiler = new FaustModuleCompiler({
@@ -152,40 +153,47 @@ const stage = new ModularXRStage(canvas, {
       );
     });
   },
+  onCloseSampleBrowser: () => {
+    auditionSeq++;
+    host.stopAudition();
+  },
   onAuditionSample: (card) => {
     const item = sampleLoader.getAllItems().find((it) => it.id === card.id);
-    if (!item || !item.url) return;
+    if (!item) return;
+    const reqId = ++auditionSeq;
+    host.stopAudition();
     stage.sampleBrowser3D.setStatusText(`AUDITIONING ${item.label}…`);
     void sampleLoader.decodeSample(item, host.context).then((decoded) => {
-      if (!decoded) return;
+      if (!decoded || reqId !== auditionSeq || !stage.sampleBrowser3D.isOpen) return;
       host.auditionSample(decoded.samples, decoded.sampleRate);
       stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
       stage.sampleBrowser3D.setStatusText(`AUDITION: ${item.label} (${decoded.durationMs}ms)`);
     }).catch(() => {
-      stage.sampleBrowser3D.setStatusText(`PREVIEW FAILED: ${item.label}`);
+      if (reqId === auditionSeq) {
+        stage.sampleBrowser3D.setStatusText(`PREVIEW FAILED: ${item.label}`);
+      }
     });
   },
   onSelectSample: (nodeId, card) => {
     const item = sampleLoader.getAllItems().find((it) => it.id === card.id);
     const mod = scene.modules.find((m) => m.id === nodeId);
     if (!item || !mod) return;
+    const reqId = ++auditionSeq;
+    host.stopAudition();
     sampleLoader.markRecent(item.id);
     mod.sampleSource = item.sourceUri;
     if (item.builtinBank !== undefined) {
       const bankNorm = item.builtinBank / 3;
       mod.params.bank = bankNorm;
       host.setParam(nodeId, 'bank', bankNorm);
-      stage.loadScene(scene, false);
-      stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
-      publishRoomEdit();
-      statusReadout.textContent = `SAMPLER ${nodeId}: ${item.label}`;
-      return;
     }
     stage.sampleBrowser3D.setStatusText(`LOADING ${item.label}…`);
     void sampleLoader.decodeSample(item, host.context).then((decoded) => {
       if (!decoded) return;
       host.loadOneshotSample(nodeId, decoded.samples);
-      host.auditionSample(decoded.samples, decoded.sampleRate);
+      if (reqId === auditionSeq) {
+        host.auditionSample(decoded.samples, decoded.sampleRate);
+      }
       stage.loadScene(scene, false);
       stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
       stage.sampleBrowser3D.setStatusText(`LOADED: ${item.label} (${decoded.durationMs}ms)`);

@@ -22,6 +22,8 @@ export interface ModularAudioHostOptions {
 export class ModularAudioHost {
   private audioCtx: AudioContext | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private activeAuditionSource: AudioBufferSourceNode | null = null;
+  private activeAuditionGain: GainNode | null = null;
   private cmdWriter: CommandRingWriter | null = null;
   private telemReader: TelemetrySharedReader | null = null;
   private pannerL: PannerNode | null = null;
@@ -289,7 +291,35 @@ export class ModularAudioHost {
     else this.pendingRegistrations.push(send);
   }
 
+  stopAudition(): void {
+    const src = this.activeAuditionSource;
+    const gain = this.activeAuditionGain;
+    this.activeAuditionSource = null;
+    this.activeAuditionGain = null;
+    if (src) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // Already stopped
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    if (gain) {
+      try {
+        gain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+  }
+
   auditionSample(samples: Float32Array, sampleRate = 48000): void {
+    this.stopAudition();
     const ctx = this.audioCtx ?? (typeof AudioContext !== 'undefined' ? new AudioContext({ sampleRate }) : null);
     if (!ctx) return;
     if (!this.audioCtx) this.audioCtx = ctx;
@@ -304,6 +334,20 @@ export class ModularAudioHost {
     src.buffer = buf;
     src.connect(gain);
     gain.connect(ctx.destination);
+    this.activeAuditionSource = src;
+    this.activeAuditionGain = gain;
+    src.onended = () => {
+      if (this.activeAuditionSource === src) {
+        this.activeAuditionSource = null;
+        this.activeAuditionGain = null;
+      }
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
     src.start();
   }
 

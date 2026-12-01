@@ -108,6 +108,7 @@ export interface StageCallbacks {
   onMorph3D?: (x: number, y: number, z: number) => void;
   onStatusReadout?: (text: string) => void;
   onOpenSampleBrowser?: (nodeId: string) => void;
+  onCloseSampleBrowser?: () => void;
   onAuditionSample?: (item: SampleBrowserCardData) => void;
   onSelectSample?: (nodeId: string, item: SampleBrowserCardData) => void;
   onAddSampleRepo?: (rawHandle: string) => void;
@@ -1306,6 +1307,14 @@ export class ModularXRStage {
     this.callbacks.onStatusReadout?.(`SAMPLE BROWSER: ${nodeId.toUpperCase()}`);
   }
 
+  private closeSampleBrowser(): void {
+    if (!this.sampleBrowser3D.isOpen) return;
+    this.sampleBrowser3D.close();
+    this.sampleHoverCard = null;
+    this.sampleAuditionedId = null;
+    this.callbacks.onCloseSampleBrowser?.();
+  }
+
   private executeContextMenuAction(action: ContextMenuAction): void {
     const target = this.contextMenu3D.currentTarget;
     this.contextMenu3D.close();
@@ -2349,7 +2358,7 @@ export class ModularXRStage {
             }
           );
         } else {
-          this.sampleBrowser3D.close();
+          this.closeSampleBrowser();
         }
         return true;
       }
@@ -2366,7 +2375,7 @@ export class ModularXRStage {
       }
       const overBack = this.raycaster.intersectObject(this.sampleBrowser3D.backPlate, false);
       if (overBack.length === 0) {
-        this.sampleBrowser3D.close();
+        this.closeSampleBrowser();
       }
       return true;
     }
@@ -3235,7 +3244,7 @@ export class ModularXRStage {
           return;
         }
         if (this.sampleBrowser3D.isOpen) {
-          this.sampleBrowser3D.close();
+          this.closeSampleBrowser();
           return;
         }
         if (this.systemMenu3D.isOpen) {

@@ -66,49 +66,74 @@ export function computeWaveformPeaks(samples: Float32Array, bins = 24): number[]
   return out.map((v) => Math.max(0.06, Math.min(1, v / maxPeak)));
 }
 
-export function createBuiltinSampleItems(): SampleBrowserItem[] {
-  return [
-    {
-      id: 'builtin:kick',
-      label: 'BUILTIN KICK',
-      packTitle: 'CORE',
-      sourceUri: 'builtin:kick',
-      category: 'kick',
-      durationMs: 260,
-      peaks: synthPlaceholderPeaks('kick', 1),
-      builtinBank: 0
-    },
-    {
-      id: 'builtin:snare',
-      label: 'BUILTIN SNARE',
-      packTitle: 'CORE',
-      sourceUri: 'builtin:snare',
-      category: 'snare',
-      durationMs: 220,
-      peaks: synthPlaceholderPeaks('snare', 2),
-      builtinBank: 1
-    },
-    {
-      id: 'builtin:hat',
-      label: 'BUILTIN HAT',
-      packTitle: 'CORE',
-      sourceUri: 'builtin:hat',
-      category: 'hat',
-      durationMs: 110,
-      peaks: synthPlaceholderPeaks('hat', 3),
-      builtinBank: 2
-    },
-    {
-      id: 'builtin:chord',
-      label: 'BUILTIN CHORD',
-      packTitle: 'CORE',
-      sourceUri: 'builtin:chord',
-      category: 'chord',
-      durationMs: 520,
-      peaks: synthPlaceholderPeaks('chord', 4),
-      builtinBank: 3
+/**
+ * Synthesizes exact procedural PCM matching `oneshot_sampler.cpp` for the 4 built-in banks
+ * (0: Kick, 1: Snare, 2: Hat, 3: Chord) so built-in samples audition and replace custom PCM cleanly.
+ */
+export function synthesizeBuiltinSample(bankIndex: number, sampleRate = 48000): DecodedSampleData {
+  const durSec = bankIndex === 2 ? 0.16 : bankIndex === 3 ? 0.56 : 0.34;
+  const length = Math.max(1, Math.round(sampleRate * durSec));
+  const samples = new Float32Array(length);
+  const twoPi = Math.PI * 2;
+  let rng = (0x99 ^ 0xa511e9b3) >>> 0;
+  const nextBipolar = () => {
+    rng ^= (rng << 13) >>> 0;
+    rng ^= rng >>> 17;
+    rng ^= (rng << 5) >>> 0;
+    return (rng / 0xffffffff) * 2 - 1;
+  };
+
+  for (let i = 0; i < length; i++) {
+    const t = i / sampleRate;
+    let s = 0;
+    if (bankIndex === 0) {
+      const env = Math.exp(-t * 9.5);
+      const f = 48.0 + 165.0 * Math.exp(-t * 38.0);
+      s = Math.sin(twoPi * f * t) * env;
+    } else if (bankIndex === 1) {
+      const tone = Math.sin(twoPi * 185.0 * t) * Math.exp(-t * 18.0);
+      const noise = nextBipolar() * Math.exp(-t * 12.0);
+      s = 0.55 * tone + 0.65 * noise;
+    } else if (bankIndex === 2) {
+      s = nextBipolar() * Math.exp(-t * 36.0);
+    } else {
+      const env = Math.exp(-t * 4.5);
+      const f1 = Math.sin(twoPi * 261.63 * t);
+      const f2 = Math.sin(twoPi * 311.13 * t);
+      const f3 = Math.sin(twoPi * 392.0 * t);
+      s = (f1 + f2 + f3) * 0.33 * env;
     }
+    samples[i] = Math.tanh(s * 1.45);
+  }
+
+  return {
+    samples,
+    sampleRate,
+    durationMs: Math.round(durSec * 1000),
+    peaks: computeWaveformPeaks(samples, 24)
+  };
+}
+
+export function createBuiltinSampleItems(): SampleBrowserItem[] {
+  const specs: Array<{ bank: number; id: string; label: string; category: SampleCategoryId }> = [
+    { bank: 0, id: 'builtin:kick', label: 'BUILTIN KICK', category: 'kick' },
+    { bank: 1, id: 'builtin:snare', label: 'BUILTIN SNARE', category: 'snare' },
+    { bank: 2, id: 'builtin:hat', label: 'BUILTIN HAT', category: 'hat' },
+    { bank: 3, id: 'builtin:chord', label: 'BUILTIN CHORD', category: 'chord' }
   ];
+  return specs.map((sp) => {
+    const synth = synthesizeBuiltinSample(sp.bank, 48000);
+    return {
+      id: sp.id,
+      label: sp.label,
+      packTitle: 'CORE',
+      sourceUri: sp.id,
+      category: sp.category,
+      durationMs: synth.durationMs,
+      peaks: synth.peaks,
+      builtinBank: sp.bank
+    };
+  });
 }
 
 export class SamplePackLoader {
@@ -241,6 +266,16 @@ export class SamplePackLoader {
   }
 
   async decodeSample(item: SampleBrowserItem, externalCtx?: AudioContext | null): Promise<DecodedSampleData | null> {
+    if (item.builtinBank !== undefined) {
+      const cachedBuiltin = this.decodedCache.get(item.id);
+      if (cachedBuiltin) return cachedBuiltin;
+      const sr = externalCtx?.sampleRate ?? 48000;
+      const synth = synthesizeBuiltinSample(item.builtinBank, sr);
+      item.peaks = synth.peaks;
+      item.durationMs = synth.durationMs;
+      this.decodedCache.set(item.id, synth);
+      return synth;
+    }
     if (!item.url) return null;
     const cached = this.decodedCache.get(item.url);
     if (cached) return cached;

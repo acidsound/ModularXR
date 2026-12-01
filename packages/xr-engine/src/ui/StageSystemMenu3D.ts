@@ -13,6 +13,11 @@ export type StageSystemAction =
   | 'cycle_skin'
   | 'cycle_cables'
   | 'toggle_move_rot_lock'
+  | 'open_settings'
+  | 'toggle_handedness'
+  | 'toggle_paint'
+  | 'cycle_swatch'
+  | 'toggle_perform_lock'
   | 'open_camera'
   | 'open_sdk'
   | 'open_mxr'
@@ -104,6 +109,7 @@ function buildMainItems(
       badge: moveRotationLock ? 'ROT LOCKED' : 'RAY NORMAL',
       accent: moveRotationLock ? '#FFA502' : '#2ED573'
     },
+    { id: 'settings', action: 'open_settings', label: 'CONTROLS & PAINT', badge: 'HAND · LOCK · COLOR', accent: '#00C8FF' },
     {
       id: 'camera',
       action: 'open_camera',
@@ -158,7 +164,7 @@ function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTextu
 export class StageSystemMenu3D {
   readonly group = new THREE.Group();
   readonly buttonMeshes: THREE.Mesh[] = [];
-  private view: 'main' | 'load' | 'camera' = 'main';
+  private view: 'main' | 'load' | 'camera' | 'settings' = 'main';
   private loadSlots: SavedSceneSlotSummary[] = [];
   private hoveredIdx = -1;
   private activeSpecs: MenuItemSpec[] = [];
@@ -167,6 +173,11 @@ export class StageSystemMenu3D {
   private skinId: StageSkinId = 'studio_metal';
   private cableMode: CableVisibilityMode = 'solid';
   private moveRotationLock = false;
+  private dominantHand: 'right' | 'left' = 'right';
+  private paintMode = false;
+  private swatchHex = '#00C8FF';
+  private swatchLabel = 'SKY CYAN';
+  private performLock = false;
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -177,7 +188,7 @@ export class StageSystemMenu3D {
     this.group.renderOrder = 40;
 
     const backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.38, 0.66),
+      new THREE.PlaneGeometry(0.38, 0.70),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -187,7 +198,7 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    backPlate.position.set(0, -0.074, -0.003);
+    backPlate.position.set(0, -0.092, -0.003);
     backPlate.renderOrder = 40;
     this.group.add(backPlate);
 
@@ -212,8 +223,8 @@ export class StageSystemMenu3D {
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
-    // Pre-allocate 15 reusable row meshes
-    for (let i = 0; i < 15; i++) {
+    // Pre-allocate 16 reusable row meshes
+    for (let i = 0; i < 16; i++) {
       const btn = new THREE.Mesh(
         new THREE.PlaneGeometry(0.34, 0.034),
         new THREE.MeshBasicMaterial({
@@ -236,8 +247,15 @@ export class StageSystemMenu3D {
     return this.group.visible;
   }
 
-  get currentView(): 'main' | 'load' | 'camera' {
+  get currentView(): 'main' | 'load' | 'camera' | 'settings' {
     return this.view;
+  }
+
+  openSettings(): void {
+    this.view = 'settings';
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
   }
 
   openMain(): void {
@@ -311,9 +329,61 @@ export class StageSystemMenu3D {
     if (this.view === 'main') this.rebuildRows();
   }
 
+  setDominantHand(hand: 'right' | 'left'): void {
+    if (this.dominantHand === hand) return;
+    this.dominantHand = hand;
+    if (this.view === 'settings') this.rebuildRows();
+  }
+
+  setPaintState(paintMode: boolean, swatchHex: string, swatchLabel: string): void {
+    if (this.paintMode === paintMode && this.swatchHex === swatchHex && this.swatchLabel === swatchLabel) return;
+    this.paintMode = paintMode;
+    this.swatchHex = swatchHex;
+    this.swatchLabel = swatchLabel;
+    if (this.view === 'settings') this.rebuildRows();
+  }
+
+  setPerformLock(locked: boolean): void {
+    if (this.performLock === locked) return;
+    this.performLock = locked;
+    if (this.view === 'settings') this.rebuildRows();
+  }
+
   private rebuildRows(): void {
     if (this.view === 'main') {
       this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode, this.skinId, this.cableMode, this.moveRotationLock);
+    } else if (this.view === 'settings') {
+      this.activeSpecs = [
+        {
+          id: 'handedness',
+          action: 'toggle_handedness',
+          label: `HANDEDNESS: ${this.dominantHand.toUpperCase()}`,
+          badge: this.dominantHand === 'right' ? 'L: PALETTE · R: GRIP' : 'R: PALETTE · L: GRIP',
+          accent: '#38E8DF'
+        },
+        {
+          id: 'paint_mode',
+          action: 'toggle_paint',
+          label: this.paintMode ? 'PAINT MODE: ON' : 'PAINT MODE: OFF',
+          badge: this.paintMode ? 'CLICK TO COLOR' : 'P KEY / STICK',
+          accent: this.paintMode ? this.swatchHex : '#94A3B8'
+        },
+        {
+          id: 'swatch',
+          action: 'cycle_swatch',
+          label: `SWATCH: ${this.swatchLabel}`,
+          badge: '1-5 / NEXT',
+          accent: this.swatchHex
+        },
+        {
+          id: 'perform_lock',
+          action: 'toggle_perform_lock',
+          label: this.performLock ? 'PERFORM LOCK: ON' : 'PERFORM LOCK: OFF',
+          badge: this.performLock ? 'CABLES SAFE' : 'EDITABLE',
+          accent: this.performLock ? '#FFA502' : '#2ED573'
+        },
+        { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
+      ];
     } else if (this.view === 'camera') {
       this.activeSpecs = [
         ...CAMERA_PRESETS.map((c) => ({
@@ -350,9 +420,11 @@ export class StageSystemMenu3D {
         ctx,
         this.view === 'main'
           ? 'SCENE · XR · TOOLS'
-          : this.view === 'camera'
-            ? 'CAMERA PRESETS'
-            : 'SELECT SCENE TO LOAD',
+          : this.view === 'settings'
+            ? 'HANDEDNESS · PAINT · LOCK'
+            : this.view === 'camera'
+              ? 'CAMERA PRESETS'
+              : 'SELECT SCENE TO LOAD',
         10,
         48
       );

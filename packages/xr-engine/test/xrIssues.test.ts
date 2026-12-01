@@ -193,8 +193,8 @@ describe('Issue #5: XR-first 3D Sample Browser & OneshotSampler context entry', 
     expect(browser.currentCategory).toBe('snare');
     expect(browser.filteredItems[0]?.label).toBe('SD 01');
 
-    expect(browser.isAutoPreviewEnabled).toBe(true);
-    expect(browser.toggleAutoPreview()).toBe(false);
+    expect(browser.isAutoPreviewEnabled).toBe(false);
+    expect(browser.toggleAutoPreview()).toBe(true);
     browser.dispose();
   });
 

@@ -4,6 +4,7 @@
 >
 > **Companion Docs**:
 > - [PROJECT_CONTEXT.md](file:///.agent/PROJECT_CONTEXT.md) — Locked architecture, visual & portability rules (always read first)
+> - [CONTROLS.md](file:///docs/CONTROLS.md) — Desktop / Mobile / VR situation-by-situation input matrix & gap analysis
 > - [SPEC_MXR_FORMAT.md](file:///docs/SPEC_MXR_FORMAT.md) — `.mxr` v1.0.0 JSON & `.mxrb` bundle format specification
 > - [DESIGN_MULTIPLAYER_EDGE_SYNC.md](file:///docs/DESIGN_MULTIPLAYER_EDGE_SYNC.md) — `packages/net-sync` & `apps/edge-sync` (Cloudflare Workers + DO + R2 + Yjs + WebRTC PLL/IK) blueprint
 > - [DESIGN_DESKTOP_COMPANION.md](file:///docs/DESIGN_DESKTOP_COMPANION.md) — `apps/desktop-director` (Electron OBS Clean-Feed Director + UDP TouchOSC + Ableton Link + MIDI Bridge) blueprint

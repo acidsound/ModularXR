@@ -255,7 +255,7 @@ export class SamplePackLoader {
         sourceUri,
         url: entry.url,
         category: inferSampleCategory(entry.sound),
-        peaks: synthPlaceholderPeaks(entry.category, added + 1)
+        peaks: []
       });
       added++;
     }

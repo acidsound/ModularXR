@@ -86,20 +86,25 @@ function makeSampleCardTexture(
   drawText(ctx, `${item.packTitle} · ${durStr}`, 304, 26, 110);
   ctx.textAlign = 'left';
 
-  // 24-bar mini waveform silhouette (Eye preview!)
-  const peaks = item.peaks.length > 0 ? item.peaks : [0.2, 0.8, 0.5, 0.2];
+  // 24-bar mini waveform silhouette (flat baseline until sample audio is actually loaded)
   const waveX = 16;
   const waveY = 86;
   const waveW = 288;
-  const maxBarH = 44;
-  const barW = Math.max(4, Math.floor(waveW / peaks.length) - 3);
-  const step = waveW / peaks.length;
+  if (item.peaks.length === 0) {
+    ctx.fillStyle = hovered || active ? `${accent}88` : '#334155';
+    ctx.fillRect(waveX, waveY - 1, waveW, 2);
+  } else {
+    const peaks = item.peaks;
+    const maxBarH = 44;
+    const barW = Math.max(4, Math.floor(waveW / peaks.length) - 3);
+    const step = waveW / peaks.length;
 
-  ctx.fillStyle = hovered || active ? accent : `${accent}AA`;
-  for (let i = 0; i < peaks.length; i++) {
-    const h = Math.max(4, Math.round(peaks[i]! * maxBarH));
-    const bx = waveX + i * step;
-    ctx.fillRect(bx, waveY - h * 0.5, barW, h);
+    ctx.fillStyle = hovered || active ? accent : `${accent}AA`;
+    for (let i = 0; i < peaks.length; i++) {
+      const h = Math.max(4, Math.round(peaks[i]! * maxBarH));
+      const bx = waveX + i * step;
+      ctx.fillRect(bx, waveY - h * 0.5, barW, h);
+    }
   }
 
   return createTextTexture(canvas);
@@ -145,11 +150,11 @@ export class SampleBrowser3D {
   private recentItems: SampleBrowserCardData[] = [];
   private category: SampleBrowserCategory = 'kick';
   private page = 0;
-  private autoPreview = true;
+  private autoPreview = false;
   private hoveredCategory: SampleBrowserCategory | null = null;
   private hoveredCardIdx = -1;
   private hoveredNav: SampleBrowserNavAction | null = null;
-  private statusText = 'HOVER TO AUDITION · CLICK TO LOAD';
+  private statusText = 'CLICK / TRIGGER TO AUDITION & LOAD';
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -296,6 +301,11 @@ export class SampleBrowser3D {
     if (this.statusText === text) return;
     this.statusText = text;
     this.refreshHeader();
+  }
+
+  attachToPose(worldPos: THREE.Vector3, worldQuat: THREE.Quaternion): void {
+    this.group.position.copy(worldPos);
+    this.group.quaternion.copy(worldQuat);
   }
 
   openFor(nodeId: string, activeSourceUri: string | null): void {

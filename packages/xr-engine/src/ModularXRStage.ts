@@ -30,6 +30,12 @@ import { PoseSmoother3D } from './input/PoseSmoother.js';
 import { computeRayNormalPlaneQuaternion } from './input/RayPlacement.js';
 import { XrControlGesture, XrControlPicker, type XrControlHit } from './input/XrControlGesture.js';
 import { XrControllerVisual, type XrControllerMode } from './input/XrControllerVisuals.js';
+import {
+  XrHandGestureDetector,
+  XrHandVisual,
+  type HandJointSnapshot
+} from './input/XrHandTracking.js';
+import { PalmQuickDock3D, type PalmDockAction } from './ui/PalmQuickDock3D.js';
 import { UndoRedoManager } from './history/UndoRedoManager.js';
 import {
   ZeroGLocomotion,
@@ -163,6 +169,7 @@ export class ModularXRStage {
   readonly keyboard3D = new VirtualKeyboard3D();
   readonly swatchPopout3D = new SwatchPopout3D();
   readonly sampleBrowser3D = new SampleBrowser3D();
+  readonly palmQuickDock3D = new PalmQuickDock3D();
   private sampleHoverCard: SampleBrowserCardData | null = null;
   private sampleHoverStartMs = 0;
   private sampleAuditionedId: string | null = null;
@@ -237,6 +244,22 @@ export class ModularXRStage {
 
   private xrControllers: THREE.Group[] = [];
   private xrGrips: THREE.Group[] = [];
+  private xrHands: THREE.XRHandSpace[] = [];
+  private xrIsHandMode: [boolean, boolean] = [false, false];
+  private readonly xrHandDetectors: [XrHandGestureDetector, XrHandGestureDetector] = [
+    new XrHandGestureDetector(),
+    new XrHandGestureDetector()
+  ];
+  private readonly xrHandVisuals: XrHandVisual[] = [];
+  private readonly xrHandJointMaps: [Map<string, THREE.Vector3>, Map<string, THREE.Vector3>] = [
+    new Map(),
+    new Map()
+  ];
+  private readonly xrHandPokeCooldownSec: [number, number] = [-10, -10];
+  private readonly xrHandLastPokedKey: [string | null, string | null] = [null, null];
+  private readonly tmpHandRay = new THREE.Ray();
+  private readonly tmpHandVec = new THREE.Vector3();
+  private readonly tmpHandQuat = new THREE.Quaternion();
   private readonly xrControllerVisuals: XrControllerVisual[] = [];
   private readonly xrRayLines: THREE.Line[] = [];
   private readonly xrControllerModes: XrControllerMode[] = ['ray', 'ray'];
@@ -338,7 +361,7 @@ export class ModularXRStage {
       this.keyboard3D.group
     );
 
-    this.scene.add(this.swatchPopout3D.group, this.sampleBrowser3D.group);
+    this.scene.add(this.swatchPopout3D.group, this.sampleBrowser3D.group, this.palmQuickDock3D.group);
 
     this.setupLighting();
     this.bindInputHandlers();
@@ -544,15 +567,40 @@ export class ModularXRStage {
       this.locomotion.rigGroup.add(ctrl);
       this.xrControllers.push(ctrl);
 
+      const hand = this.renderer.xr.getHand(i);
+      this.locomotion.rigGroup.add(hand);
+      this.xrHands.push(hand);
+      const handVisual = new XrHandVisual(i === 0 ? STUDIO_PALETTE_5[0].hex : this.activeSwatchHex);
+      this.scene.add(handVisual.group);
+      this.xrHandVisuals.push(handVisual);
+
       ctrl.addEventListener('connected', (ev) => {
-        this.xrGripInputSources[i] = (ev as unknown as { data: XRInputSource }).data ?? null;
+        const src = (ev as unknown as { data: XRInputSource }).data ?? null;
+        this.xrGripInputSources[i] = src;
         this.xrSmoothedValid[i] = false;
         this.xrControllerSmoothers[i]?.reset();
+        const isHand = Boolean(src?.hand);
+        this.xrIsHandMode[i] = isHand;
+        this.xrHandDetectors[i]?.reset();
+        if (isHand) {
+          visual.controllerGroup.visible = false;
+          rayLine.visible = false;
+          handVisual.group.visible = true;
+          this.callbacks.onStatusReadout?.('XR INPUT: HAND TRACKING ACTIVE');
+        } else {
+          visual.controllerGroup.visible = true;
+          rayLine.visible = this.xrControllerModes[i] === 'ray';
+          handVisual.group.visible = false;
+        }
       });
       ctrl.addEventListener('disconnected', () => {
         this.xrGripInputSources[i] = null;
+        this.xrIsHandMode[i] = false;
         this.xrSmoothedValid[i] = false;
         this.xrControllerSmoothers[i]?.reset();
+        this.xrHandDetectors[i]?.reset();
+        handVisual.group.visible = false;
+        visual.controllerGroup.visible = true;
         this.setXrControllerMode(i, 'ray');
         this.percStrikeDetectors[i]?.reset();
         if (this.activeCableOp?.xrControllerIndex === i) this.cancelActiveCableOp();
@@ -3772,6 +3820,7 @@ export class ModularXRStage {
 
       const otherControl = this.updateXrControl(1 - domIdx);
       const domControl = this.updateXrControl(domIdx);
+      this.updateXrHandTracking(dt, tSec, domIdx, offIdx);
       if (!this.xrLocomotionGrab && !this.activeCableOp && !this.xrMovingModuleId && !this.xrMovingRackId) {
         const focusedControl = this.xrGestures[domIdx]?.control ??
           this.xrGestures[1 - domIdx]?.control ?? domControl ?? otherControl;
@@ -3885,6 +3934,263 @@ export class ModularXRStage {
     this.renderer.render(this.scene, this.camera);
   };
 
+  private executePalmDockAction(action: PalmDockAction): void {
+    switch (action) {
+      case 'toggle_groove':
+        this.triggerToggleAudio();
+        break;
+      case 'toggle_palette':
+        this.togglePalette();
+        break;
+      case 'open_menu':
+        this.toggleContextMenu();
+        break;
+      case 'panic':
+        this.triggerPanic();
+        break;
+      case 'undo':
+        this.undo();
+        break;
+      case 'redo':
+        this.redo();
+        break;
+      case 'cycle_cables':
+        this.cycleCableVisibility();
+        break;
+      case 'toggle_paint':
+        this.togglePaintMode();
+        break;
+    }
+  }
+
+  private updateXrHandTracking(dt: number, tSec: number, domIdx: number, offIdx: number): void {
+    const anyHand = this.xrIsHandMode[0] || this.xrIsHandMode[1];
+    if (!anyHand) {
+      this.palmQuickDock3D.setVisible(false);
+      return;
+    }
+
+    const activeCam: THREE.Camera = this.renderer.xr.getCamera();
+    activeCam.getWorldPosition(this.tmpCamPos);
+    activeCam.getWorldQuaternion(this.tmpHandQuat);
+    const percTargets = this.builder.spatialInstruments.filter((sp) => sp.typeId === 'SpatialPercPads');
+
+    const states: Array<ReturnType<XrHandGestureDetector['update']> | null> = [null, null];
+
+    for (let ci = 0; ci < 2; ci++) {
+      const visual = this.xrHandVisuals[ci];
+      if (!this.xrIsHandMode[ci] || !visual) {
+        if (visual) visual.group.visible = false;
+        continue;
+      }
+      const hand = this.xrHands[ci];
+      const joints = hand?.joints;
+      if (!joints || !joints['wrist'] || !joints['index-finger-tip'] || !joints['thumb-tip']) {
+        visual.group.visible = false;
+        continue;
+      }
+
+      const jointMap = this.xrHandJointMaps[ci]!;
+      for (const [jName, jSpace] of Object.entries(joints)) {
+        if (!jSpace) continue;
+        let v = jointMap.get(jName);
+        if (!v) {
+          v = new THREE.Vector3();
+          jointMap.set(jName, v);
+        }
+        jSpace.getWorldPosition(v);
+      }
+
+      const wristPos = jointMap.get('wrist');
+      const thumbTip = jointMap.get('thumb-tip');
+      const indexTip = jointMap.get('index-finger-tip');
+      const middleTip = jointMap.get('middle-finger-tip');
+      const ringTip = jointMap.get('ring-finger-tip');
+      const pinkyTip = jointMap.get('pinky-finger-tip');
+      const indexMcp = jointMap.get('index-finger-metacarpal');
+      const middleMcp = jointMap.get('middle-finger-metacarpal');
+      const pinkyMcp = jointMap.get('pinky-finger-metacarpal');
+      if (!wristPos || !thumbTip || !indexTip || !middleTip || !ringTip || !pinkyTip || !indexMcp || !middleMcp || !pinkyMcp) {
+        visual.group.visible = false;
+        continue;
+      }
+
+      joints['wrist'].getWorldQuaternion(this.tmpQuatB);
+      const snap: HandJointSnapshot = {
+        wrist: wristPos,
+        wristQuat: this.tmpQuatB,
+        thumbTip,
+        indexTip,
+        middleTip,
+        ringTip,
+        pinkyTip,
+        indexMcp,
+        middleMcp,
+        pinkyMcp
+      };
+
+      const handSide: 'left' | 'right' =
+        this.xrGripInputSources[ci]?.handedness === 'left'
+          ? 'left'
+          : this.xrGripInputSources[ci]?.handedness === 'right'
+            ? 'right'
+            : ci === 0
+              ? 'left'
+              : 'right';
+
+      const detector = this.xrHandDetectors[ci]!;
+      const st = detector.update(snap, handSide, this.tmpCamPos, tSec);
+      states[ci] = st;
+      visual.setColor(this.activeSwatchHex);
+      visual.group.visible = true;
+      visual.updateFromJoints(jointMap, st, this.tmpHandQuat);
+
+      // 1. Bare-hand SpatialPercPads velocity striking (no drumstick toggle required!)
+      if (percTargets.length > 0 && !st.pinching && !st.fistGrabbing) {
+        const strikes = this.percStrikeDetectors[ci]!.sample(st.indexTip, percTargets, dt, tSec);
+        for (const strike of strikes) {
+          this.callbacks.onParamChange?.(strike.nodeId, 'strike_vel', strike.velocityNorm);
+          setTimeout(() => this.callbacks.onParamChange?.(strike.nodeId, 'strike_vel', 0.0), 35);
+          this.callbacks.onStatusReadout?.(
+            `HAND PERC STRIKE (${strike.nodeId}) · ${Math.round(strike.velocityNorm * 100)}%`
+          );
+        }
+      }
+
+      // 2. Direct Index-Fingertip Poke on 16x4 step pads and LED buttons
+      if (!st.pinching && !st.fistGrabbing && !this.xrGestures[ci] && this.currentScene) {
+        let pokedKey: string | null = null;
+        for (const pad of this.builder.stepPads) {
+          pad.hitMesh.getWorldPosition(this.tmpHandVec);
+          if (this.tmpHandVec.distanceToSquared(st.indexTip) < 0.016 * 0.016) {
+            pokedKey = `pad:${pad.nodeId}:${pad.row}:${pad.step}`;
+            if (pokedKey !== this.xrHandLastPokedKey[ci] && tSec - (this.xrHandPokeCooldownSec[ci] ?? -10) >= 0.24) {
+              this.xrHandLastPokedKey[ci] = pokedKey;
+              this.xrHandPokeCooldownSec[ci] = tSec;
+              const nextState = (pad.state + 1) % 3;
+              pad.setState(nextState, false);
+              const mod = this.currentScene.modules.find((m) => m.id === pad.nodeId);
+              if (mod?.seqCells?.[pad.row]) {
+                mod.seqCells[pad.row]![pad.step] = nextState;
+              }
+              this.callbacks.onSeqStepChange?.(pad.nodeId, pad.row, pad.step, nextState);
+              this.callbacks.onSceneMutated?.();
+            }
+            break;
+          }
+        }
+        if (!pokedKey) {
+          for (const ctrl of this.builder.controls) {
+            if (ctrl.kind !== 'led_button') continue;
+            ctrl.hitMesh.getWorldPosition(this.tmpHandVec);
+            if (this.tmpHandVec.distanceToSquared(st.indexTip) < 0.018 * 0.018) {
+              pokedKey = `btn:${ctrl.nodeId}.${ctrl.paramId}`;
+              if (pokedKey !== this.xrHandLastPokedKey[ci] && tSec - (this.xrHandPokeCooldownSec[ci] ?? -10) >= 0.28) {
+                this.xrHandLastPokedKey[ci] = pokedKey;
+                this.xrHandPokeCooldownSec[ci] = tSec;
+                const steps = Math.max(2, ctrl.steps);
+                const curStep = Math.round(ctrl.value * (steps - 1));
+                const nextNorm = ((curStep + 1) % steps) / (steps - 1);
+                this.applyXrControlValue(ctrl, nextNorm);
+                this.finishXrControlHistory();
+              }
+              break;
+            }
+          }
+        }
+        if (!pokedKey) {
+          this.xrHandLastPokedKey[ci] = null;
+        }
+      }
+
+      // 3. Direct Pinch (Thumb + Index) on Dials & Faders with 70ms release de-jitter & double-pinch reset
+      if (st.pinchJustStarted && this.currentScene) {
+        let nearestCtrl: InteractiveControl3D | null = null;
+        let nearestDistSq = 0.036 * 0.036;
+        for (const ctrl of this.builder.controls) {
+          if (ctrl.kind !== 'dial' && ctrl.kind !== 'fader') continue;
+          ctrl.hitMesh.getWorldPosition(this.tmpHandVec);
+          const dSq = this.tmpHandVec.distanceToSquared(st.pinchPoint);
+          if (dSq < nearestDistSq) {
+            nearestDistSq = dSq;
+            nearestCtrl = ctrl;
+          }
+        }
+        if (nearestCtrl && !this.xrGestures.some((g) => g?.control === nearestCtrl)) {
+          if (st.doublePinch) {
+            this.resetControlToDefault(nearestCtrl);
+          } else {
+            this.tmpHandRay.origin.copy(st.pinchPoint);
+            this.tmpHandRay.direction.set(0, 0, -1).applyQuaternion(st.wristQuat).normalize();
+            this.xrGestures[ci] = new XrControlGesture(
+              { control: nearestCtrl, near: true, point: st.pinchPoint.clone() },
+              this.tmpHandRay,
+              st.wristQuat
+            );
+            detector.clearDeJitter();
+            detector.recordControlValue(tSec, nearestCtrl.value);
+            this.selectModuleById(nearestCtrl.nodeId);
+            this.showXrControlGlow(ci, nearestCtrl, true);
+          }
+        }
+      } else if (st.pinching && this.xrGestures[ci]) {
+        const gesture = this.xrGestures[ci]!;
+        this.tmpHandRay.origin.copy(st.pinchPoint);
+        this.tmpHandRay.direction.set(0, 0, -1).applyQuaternion(st.wristQuat).normalize();
+        const nextVal = gesture.sample(this.tmpHandRay, st.wristQuat);
+        detector.recordControlValue(tSec, nextVal);
+        this.applyXrControlValue(gesture.control, nextVal);
+        this.focusHud.showOnTarget(
+          gesture.control.hitMesh,
+          activeCam,
+          `${gesture.control.nodeId.toUpperCase()} · ${gesture.control.label}`,
+          this.formatControlReadout(gesture.control, nextVal),
+          gesture.control.color,
+          true
+        );
+      } else if (st.pinchJustEnded && this.xrGestures[ci]) {
+        const gesture = this.xrGestures[ci]!;
+        const stableVal = detector.getStableReleaseValue(tSec, gesture.control.value);
+        this.applyXrControlValue(gesture.control, stableVal);
+        detector.clearDeJitter();
+        this.releaseXrControl(ci);
+        this.focusHud.hide();
+      }
+
+      // 4. Fist Grab: World-Grab Zero-G locomotion on dominant hand
+      if (ci === domIdx) {
+        if (st.fistJustStarted && !this.xrGestures[ci] && !this.xrMovingModuleId && !this.xrMovingRackId) {
+          this.xrLocomotionGrab = true;
+          this.locomotion.beginWorldGrab(st.palmCenter);
+        } else if (st.fistGrabbing && this.xrLocomotionGrab) {
+          this.locomotion.updateWorldGrab(st.palmCenter, dt);
+        } else if (st.fistJustEnded && this.xrLocomotionGrab) {
+          this.xrLocomotionGrab = false;
+          this.locomotion.endWorldGrab();
+        }
+      }
+    }
+
+    // 5. Off-Hand Palm-Up 3D Quick Dock (replaces controller face buttons & stick clicks!)
+    const offState = states[offIdx];
+    const domState = states[domIdx];
+    const showDock =
+      Boolean(offState?.palmUpFacingCamera) &&
+      !this.palette3D.isOpen &&
+      !this.sampleBrowser3D.isOpen;
+    this.palmQuickDock3D.setVisible(showDock);
+    if (showDock && offState) {
+      this.palmQuickDock3D.setStatus(this.systemMenu3D.isAudioPlaying, this.paintMode);
+      this.palmQuickDock3D.attachToPalm(offState.palmCenter, offState.palmNormal, this.tmpCamPos);
+      if (domState) {
+        const act = this.palmQuickDock3D.sampleFingerPoke(domState.indexTip, tSec);
+        if (act) {
+          this.executePalmDockAction(act);
+        }
+      }
+    }
+  }
+
   dispose(): void {
     window.removeEventListener('resize', this.resize);
     this.renderer.setAnimationLoop(null);
@@ -3896,8 +4202,12 @@ export class ModularXRStage {
     for (const visual of this.xrControllerVisuals) {
       visual.dispose();
     }
+    for (const hv of this.xrHandVisuals) {
+      hv.dispose();
+    }
     this.swatchPopout3D.dispose();
     this.sampleBrowser3D.dispose();
+    this.palmQuickDock3D.dispose();
     this.palettePreview?.dispose();
     this.envTex?.dispose();
     this.renderer.dispose();

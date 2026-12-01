@@ -247,6 +247,10 @@ export class StageSystemMenu3D {
     return this.group.visible;
   }
 
+  get isAudioPlaying(): boolean {
+    return this.audioPlaying;
+  }
+
   get currentView(): 'main' | 'load' | 'camera' | 'settings' {
     return this.view;
   }

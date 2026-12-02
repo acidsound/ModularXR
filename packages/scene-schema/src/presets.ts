@@ -100,6 +100,7 @@ interface RackModuleSpec {
   seqCells?: number[][];
   seqSerialNextId?: string | null;
   seqParallelSyncId?: string | null;
+  sampleSource?: string;
 }
 
 function packRack(rack: MxrRack, specs: readonly RackModuleSpec[]): MxrModuleNode[] {
@@ -130,6 +131,7 @@ function packRack(rack: MxrRack, specs: readonly RackModuleSpec[]): MxrModuleNod
     if (spec.seqCells) node.seqCells = spec.seqCells;
     if (spec.seqSerialNextId) node.seqSerialNextId = spec.seqSerialNextId;
     if (spec.seqParallelSyncId) node.seqParallelSyncId = spec.seqParallelSyncId;
+    if (spec.sampleSource) node.sampleSource = spec.sampleSource;
     return node;
   });
 }
@@ -536,29 +538,68 @@ function createLesson05EuclideanPolyrhythm(): MxrScene {
 }
 
 function createLesson06DrumSamplerKit(): MxrScene {
-  const rack: MxrRack = {
+  const rackCtrl: MxrRack = {
+    id: 'rack_drums_ctrl',
+    title: '06 · CLOCK · EUCLID · S&H VAR CV',
+    hpWidth: 60,
+    position: [0.0, 1.16, -0.34],
+    rotation: [-0.38, 0.0, 0.0]
+  };
+  const rackBank: MxrRack = {
     id: 'rack_drums',
-    title: '06 · DRUM SAMPLER KIT & MIXER',
-    hpWidth: 146,
-    position: [0.0, 1.28, -0.38],
-    rotation: [-0.22, 0.0, 0.0]
+    title: 'MULTI-BANK DRUM SAMPLERS (BD · 808SD · HH CV) & MIXER',
+    hpWidth: 110,
+    position: [0.0, 1.44, -0.44],
+    rotation: [-0.10, 0.0, 0.0]
   };
   const modules = [
-    ...packRack(rack, [
+    ...packRack(rackCtrl, [
       { id: 'clk_1', typeId: 'MasterClockDivider', accentColor: C2, params: { bpm: bpmNorm(122), swing: 0.14, div_a: 0.20, euclid_k: 0.34, run: 1.0, reset: 0.0 } },
       { id: 'eseq_1', typeId: 'StepEuclideanSeq', accentColor: C0, params: { steps: 1.0, pulses: 0.1875, rotate: 0.1333, gate_len: 0.4, scale_span: 0.45, run: 1.0, euclid_mode: 1.0 } },
-      { id: 'kick_1', typeId: 'OneshotSampler', accentColor: C1, params: { pitch: 0.48, start: 0.0, decay: 0.78, drive: 0.44, bank: 0.0, reverse: 0.0 } },
-      { id: 'snare_1', typeId: 'OneshotSampler', accentColor: C2, params: { pitch: 0.52, start: 0.0, decay: 0.56, drive: 0.34, bank: 0.34, reverse: 0.0 } },
-      { id: 'hat_1', typeId: 'OneshotSampler', accentColor: C4, params: { pitch: 0.56, start: 0.0, decay: 0.34, drive: 0.18, bank: 0.67, reverse: 0.0 } },
-      { id: 'chord_1', typeId: 'OneshotSampler', accentColor: C3, params: { pitch: 0.50, start: 0.0, decay: 0.74, drive: 0.24, bank: 1.0, reverse: 0.0 } },
-      { id: 'mix_1', typeId: 'MatrixMixer', accentColor: C0, params: { row1_mix: 0.88, row2_mix: 0.66, row3_mix: 0.52, row4_mix: 0.72, cross_tilt: 0.90, bipolar_mode: 0.0 } }
+      { id: 'nsh_1', typeId: 'NoiseSampleHold', title: 'HAT VAR S&H', accentColor: C4, params: { slew_rise: 0.05, slew_fall: 0.05, level: 0.62, noise_color: 0.0 } }
     ]),
-    ...makeMonitors(0.82, 1.40, -0.46)
+    ...packRack(rackBank, [
+      // Strudel 24-variant Kick bank (manual VAR dial :0..:23; offline fallback -> Builtin Kick)
+      {
+        id: 'kick_1',
+        typeId: 'OneshotSampler',
+        accentColor: C1,
+        sampleSource: 'github:tidalcycles/Dirt-Samples/master#bd:0',
+        params: { pitch: 0.50, start: 0.0, decay: 0.78, drive: 0.40, bank: 0.0, reverse: 0.0 }
+      },
+      // Strudel 25-variant 808 Snare bank (manual VAR dial :0..:24; offline fallback -> Builtin Snare)
+      {
+        id: 'snare_1',
+        typeId: 'OneshotSampler',
+        accentColor: C2,
+        sampleSource: 'github:tidalcycles/Dirt-Samples/master#808sd:8',
+        params: { pitch: 0.50, start: 0.0, decay: 0.58, drive: 0.30, bank: 0.3333, reverse: 0.0 }
+      },
+      // Strudel 13-variant Hi-Hat bank driven live by S&H -> VAR CV (offline fallback -> Builtin Hat)
+      {
+        id: 'hat_1',
+        typeId: 'OneshotSampler',
+        accentColor: C4,
+        sampleSource: 'github:tidalcycles/Dirt-Samples/master#hh:8',
+        params: { pitch: 0.50, start: 0.0, decay: 0.36, drive: 0.18, bank: 0.6667, reverse: 0.0 }
+      },
+      {
+        id: 'chord_1',
+        typeId: 'OneshotSampler',
+        accentColor: C3,
+        sampleSource: 'builtin:chord',
+        params: { pitch: 0.50, start: 0.0, decay: 0.74, drive: 0.24, bank: 1.0, reverse: 0.0 }
+      },
+      { id: 'mix_1', typeId: 'MatrixMixer', accentColor: C0, params: { row1_mix: 0.88, row2_mix: 0.72, row3_mix: 0.64, row4_mix: 0.68, cross_tilt: 0.90, bipolar_mode: 0.0 } }
+    ]),
+    ...makeMonitors(0.82, 1.42, -0.46)
   ];
   const cables: MxrCable[] = [
     cable('l06_clk_kick', 'clk_1', 'div_out', 'kick_1', 'trig_in', C1),
     cable('l06_clk_snare', 'clk_1', 'euclid_out', 'snare_1', 'trig_in', C2),
     cable('l06_clk_hat', 'clk_1', 'clk_1x', 'hat_1', 'trig_in', C4),
+    cable('l06_clk_sh', 'clk_1', 'clk_1x', 'nsh_1', 'trig_in', C2),
+    cable('l06_sh_hatvar', 'nsh_1', 'sh_out', 'hat_1', 'var_cv', C4),
     cable('l06_clk_eseq', 'clk_1', 'clk_1x', 'eseq_1', 'clk_in', C2),
     cable('l06_eseq_ctrig', 'eseq_1', 'gate_out', 'chord_1', 'trig_in', C3),
     cable('l06_eseq_cpitch', 'eseq_1', 'voct_out', 'chord_1', 'voct_in', C0),
@@ -568,30 +609,39 @@ function createLesson06DrumSamplerKit(): MxrScene {
     cable('l06_c_mix', 'chord_1', 'out', 'mix_1', 'in_4', C3),
     ...wireStereoToMonitors('l06', 'mix_1', 'out_a', 'mix_1', 'out_b')
   ];
-  const base = { 'mix_1.row1_mix': 0.88, 'mix_1.row2_mix': 0.66, 'mix_1.row3_mix': 0.52, 'mix_1.row4_mix': 0.72, 'kick_1.drive': 0.44, 'chord_1.pitch': 0.50 };
+  const base = {
+    'mix_1.row1_mix': 0.88,
+    'mix_1.row2_mix': 0.72,
+    'mix_1.row3_mix': 0.64,
+    'mix_1.row4_mix': 0.68,
+    'nsh_1.level': 0.62,
+    'snare_1.bank': 0.3333,
+    'hat_1.bank': 0.6667,
+    'kick_1.drive': 0.40
+  };
   return makeSceneBase({
-    title: '06 Drum Sampler Kit',
+    title: '06 Drum Sampler & VAR CV',
     bpm: 122,
     prngSeed: 106,
     stageSkinId: 'studio_metal',
-    racks: [rack],
+    racks: [rackCtrl, rackBank],
     modules,
     cables,
     snapshots: buildSnapshots(base, [
-      { name: 'FULL KIT' },
-      { name: 'KICK & CHORD', overrides: { 'mix_1.row2_mix': 0.10, 'mix_1.row3_mix': 0.18, 'mix_1.row4_mix': 0.86 } },
-      { name: 'DRUM BREAK', overrides: { 'mix_1.row4_mix': 0.08, 'kick_1.drive': 0.72 } },
-      { name: 'CRISP HATS', overrides: { 'mix_1.row3_mix': 0.82, 'mix_1.row1_mix': 0.68 } },
-      { name: 'DEEP PITCH', overrides: { 'chord_1.pitch': 0.36, 'kick_1.drive': 0.62 } },
-      { name: 'HIGH STAB', overrides: { 'chord_1.pitch': 0.64, 'mix_1.row4_mix': 0.84 } },
-      { name: 'NO KICK', overrides: { 'mix_1.row1_mix': 0.0, 'mix_1.row2_mix': 0.76, 'mix_1.row3_mix': 0.72 } },
-      { name: 'SLAMMED', overrides: { 'kick_1.drive': 0.88, 'mix_1.row1_mix': 0.96, 'mix_1.row2_mix': 0.84 } }
+      { name: 'MULTI-BANK KIT' },
+      { name: 'TIGHT HATS', overrides: { 'nsh_1.level': 0.12, 'hat_1.bank': 0.16, 'snare_1.bank': 0.12 } },
+      { name: 'WILD HAT CV', overrides: { 'nsh_1.level': 0.94, 'hat_1.bank': 0.50, 'mix_1.row3_mix': 0.84 } },
+      { name: 'SNAP 808 SD', overrides: { 'snare_1.bank': 0.75, 'mix_1.row2_mix': 0.86 } },
+      { name: 'DEEP 808 SD', overrides: { 'snare_1.bank': 0.08, 'kick_1.drive': 0.68 } },
+      { name: 'DRUM BREAK', overrides: { 'mix_1.row4_mix': 0.08, 'nsh_1.level': 0.82 } },
+      { name: 'NO KICK FILL', overrides: { 'mix_1.row1_mix': 0.0, 'mix_1.row2_mix': 0.82, 'mix_1.row3_mix': 0.78 } },
+      { name: 'SLAMMED KIT', overrides: { 'kick_1.drive': 0.88, 'snare_1.bank': 0.58, 'nsh_1.level': 0.76 } }
     ]),
     playerMacros: [
-      { id: 'm_k', label: 'KICK', nodeId: 'mix_1', paramId: 'row1_mix', color: C1 },
-      { id: 'm_s', label: 'SNARE', nodeId: 'mix_1', paramId: 'row2_mix', color: C2 },
-      { id: 'm_h', label: 'HAT', nodeId: 'mix_1', paramId: 'row3_mix', color: C4 },
-      { id: 'm_c', label: 'CHORD', nodeId: 'mix_1', paramId: 'row4_mix', color: C3 }
+      { id: 'm_svar', label: 'SNARE VAR', nodeId: 'snare_1', paramId: 'bank', color: C2 },
+      { id: 'm_hvar', label: 'HAT VAR', nodeId: 'hat_1', paramId: 'bank', color: C4 },
+      { id: 'm_hcv', label: 'HAT CV', nodeId: 'nsh_1', paramId: 'level', color: C0 },
+      { id: 'm_kvar', label: 'KICK VAR', nodeId: 'kick_1', paramId: 'bank', color: C1 }
     ]
   });
 }
@@ -1845,12 +1895,12 @@ export const SCENE_PRESETS: readonly ScenePresetEntry[] = [
   {
     id: 'preset_tut_06_drum_kit',
     number: 6,
-    label: '06 DRUM SAMPLER KIT',
-    badge: 'SAMPLER · MIX',
+    label: '06 MULTI-BANK SAMPLER',
+    badge: 'VAR · VAR CV',
     group: 'tutorials',
     category: 'rhythm',
     accent: C2,
-    hint: 'LESSON 06 · BALANCE MATRIX MIXER FADERS & TAP SAMPLER BANKS',
+    hint: 'LESSON 06 · TURN SNARE VAR (808SD:0-24) & S&H LEVEL FOR HAT VAR CV (HH:0-12)',
     createScene: createLesson06DrumSamplerKit
   },
   {

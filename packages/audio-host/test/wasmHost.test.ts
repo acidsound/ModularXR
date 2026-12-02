@@ -229,4 +229,45 @@ describe('dsp-core.wasm + 19-module catalog + dynamic .wasm & FAUST SDK', () => 
 
     dsp.destroy();
   }, 20_000);
+
+  it('switches OneshotSampler multi-slot PCM via VAR dial & TRIG-latched VAR CV inside dsp-core.wasm', async () => {
+    const coreMod = await WebAssembly.compile(await readFile(CORE_WASM_PATH));
+    const dsp = await instantiateDspWasm(coreMod, 48000);
+
+    expect(dsp.addNode('clk', 'MasterClockDivider')).toBeGreaterThanOrEqual(0);
+    expect(dsp.addNode('orb', 'SnapshotMorphOrb')).toBeGreaterThanOrEqual(0);
+    expect(dsp.addNode('smp', 'OneshotSampler')).toBeGreaterThanOrEqual(0);
+    expect(dsp.connect('c_tr', 'clk', 'clk_1x', 'smp', 'trig_in', 1)).toBe(true);
+    expect(dsp.connect('c_vc', 'orb', 'x_out', 'smp', 'var_cv', 1)).toBe(true);
+    dsp.setMasterOutput('smp', 'out', 'out');
+
+    const slot0 = new Float32Array(512).fill(0.3);
+    const slot1 = new Float32Array(512).fill(-0.65);
+    expect(dsp.loadOneshotSampleSlot('smp', 0, 2, slot0)).toBe(true);
+    expect(dsp.loadOneshotSampleSlot('smp', 1, 2, slot1)).toBe(true);
+    dsp.setParamById('smp', 'drive', 0.0, true);
+    dsp.setParamById('smp', 'bank', 0.0, true);
+    dsp.setParamById('orb', 'orb_x', 0.0, true); // 0V -> slot 0
+
+    const first = dsp.process(128);
+    expect(first.left[16]!).toBeGreaterThan(0.1);
+
+    // Jump VAR CV mid-note to +10V: latched slot 0 MUST keep playing cleanly without cutting!
+    dsp.setParamById('orb', 'orb_x', 1.0, true);
+    const midNote = dsp.process(128);
+    expect(midNote.left[16]!).toBeGreaterThan(0.1);
+
+    // Advance to next trigger (~5800 samples): slot 1 (-0.65) must now latch & play!
+    let sawSlot1 = false;
+    for (let q = 0; q < 80; q++) {
+      const blk = dsp.process(128);
+      for (let i = 0; i < blk.left.length; i++) {
+        if (blk.left[i]! < -0.25) sawSlot1 = true;
+      }
+    }
+    expect(sawSlot1).toBe(true);
+    expect(dsp.clearOneshotSample('smp')).toBe(true);
+
+    dsp.destroy();
+  });
 });

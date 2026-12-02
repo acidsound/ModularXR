@@ -95,6 +95,17 @@ type WorkletInboundMessage =
       samples: Float32Array;
     }
   | {
+      type: 'LOAD_SAMPLE_SLOT';
+      nodeId: string;
+      slotIndex: number;
+      totalSlots: number;
+      samples: Float32Array;
+    }
+  | {
+      type: 'CLEAR_SAMPLE';
+      nodeId: string;
+    }
+  | {
       type: 'EXPORT_MXR';
       requestId: number;
     };
@@ -195,6 +206,10 @@ class ModularAudioWorkletProcessor extends AudioWorkletProcessor {
         this.dsp.setSeqLink(msg.fromNode, msg.toNode, msg.mode);
       } else if (msg.type === 'LOAD_SAMPLE' && this.dsp) {
         this.dsp.loadOneshotSample(msg.nodeId, msg.samples);
+      } else if (msg.type === 'LOAD_SAMPLE_SLOT' && this.dsp) {
+        this.dsp.loadOneshotSampleSlot(msg.nodeId, msg.slotIndex, msg.totalSlots, msg.samples);
+      } else if (msg.type === 'CLEAR_SAMPLE' && this.dsp) {
+        this.dsp.clearOneshotSample(msg.nodeId);
       } else if (msg.type === 'EXPORT_MXR' && this.dsp) {
         this.port.postMessage({
           type: 'MXR_EXPORTED',

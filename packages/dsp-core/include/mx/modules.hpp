@@ -32,6 +32,14 @@ const MxModuleVTable* get_monitor_speaker_3d_vtable();
 
 // Direct runtime helpers
 void oneshot_sampler_load_pcm(void* instance, const float* samples, uint32_t length);
+void oneshot_sampler_load_pcm_slot(
+    void* instance,
+    uint32_t slot_idx,
+    uint32_t total_slots,
+    const float* samples,
+    uint32_t length
+);
+void oneshot_sampler_clear_pcm(void* instance);
 
 void matrix_seq_set_cell(void* instance, uint32_t row, uint32_t step, uint8_t state);
 uint8_t matrix_seq_get_cell(const void* instance, uint32_t row, uint32_t step);

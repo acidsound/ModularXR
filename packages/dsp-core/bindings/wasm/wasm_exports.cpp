@@ -198,6 +198,25 @@ int32_t mx_graph_load_sample(mx::PatchGraph* graph, const char* node_id, const f
     return graph->load_oneshot_sample(node_id, pcm_ptr, length) ? 1 : 0;
 }
 
+MX_WASM_EXPORT("mx_graph_load_sample_slot")
+int32_t mx_graph_load_sample_slot(
+    mx::PatchGraph* graph,
+    const char* node_id,
+    uint32_t slot_idx,
+    uint32_t total_slots,
+    const float* pcm_ptr,
+    uint32_t length
+) {
+    if (!graph || !node_id) return 0;
+    return graph->load_oneshot_sample_slot(node_id, slot_idx, total_slots, pcm_ptr, length) ? 1 : 0;
+}
+
+MX_WASM_EXPORT("mx_graph_clear_sample")
+int32_t mx_graph_clear_sample(mx::PatchGraph* graph, const char* node_id) {
+    if (!graph || !node_id) return 0;
+    return graph->clear_oneshot_sample(node_id) ? 1 : 0;
+}
+
 MX_WASM_EXPORT("mx_graph_set_seq_cell")
 int32_t mx_graph_set_seq_cell(mx::PatchGraph* graph, uint32_t node_idx, uint32_t row, uint32_t step, uint32_t state) {
     if (!graph) return 0;

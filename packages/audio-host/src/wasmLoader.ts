@@ -57,6 +57,15 @@ export interface DspWasmExports {
     pcmPtr: number,
     length: number
   ): number;
+  mx_graph_load_sample_slot(
+    graphPtr: number,
+    nodeIdPtr: number,
+    slotIdx: number,
+    totalSlots: number,
+    pcmPtr: number,
+    length: number
+  ): number;
+  mx_graph_clear_sample(graphPtr: number, nodeIdPtr: number): number;
   mx_graph_set_seq_cell(
     graphPtr: number,
     nodeIdx: number,
@@ -328,6 +337,41 @@ export class DspWasmInstance {
     } finally {
       this.exports.mx_free(ptr);
     }
+  }
+
+  loadOneshotSampleSlot(
+    nodeId: string,
+    slotIndex: number,
+    totalSlots: number,
+    samples: Float32Array
+  ): boolean {
+    const ptr = samples.length > 0 ? this.exports.mx_alloc(samples.length * 4) : 0;
+    if (ptr && samples.length > 0) {
+      new Float32Array(this.exports.memory.buffer, ptr, samples.length).set(samples);
+    }
+    try {
+      return this.withCString(
+        nodeId,
+        (nPtr) =>
+          this.exports.mx_graph_load_sample_slot(
+            this.graphPtr,
+            nPtr,
+            slotIndex,
+            totalSlots,
+            ptr,
+            samples.length
+          ) !== 0
+      );
+    } finally {
+      if (ptr) this.exports.mx_free(ptr);
+    }
+  }
+
+  clearOneshotSample(nodeId: string): boolean {
+    return this.withCString(
+      nodeId,
+      (nPtr) => this.exports.mx_graph_clear_sample(this.graphPtr, nPtr) !== 0
+    );
   }
 
   setSeqCell(nodeIdx: number, row: number, step: number, state: number): boolean {

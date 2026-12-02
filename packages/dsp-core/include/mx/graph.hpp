@@ -129,6 +129,14 @@ public:
 
     void set_master_output(const std::string& node_id, const std::string& port_l, const std::string& port_r);
     bool load_oneshot_sample(const std::string& node_id, const float* samples, uint32_t length);
+    bool load_oneshot_sample_slot(
+        const std::string& node_id,
+        uint32_t slot_idx,
+        uint32_t total_slots,
+        const float* samples,
+        uint32_t length
+    );
+    bool clear_oneshot_sample(const std::string& node_id);
     bool set_seq_cell(uint32_t node_idx, uint32_t row, uint32_t step, uint8_t state);
     bool set_seq_cell_by_id(const std::string& node_id, uint32_t row, uint32_t step, uint8_t state);
     bool set_seq_link(const std::string& from_node_id, const std::string& to_node_id, int mode);

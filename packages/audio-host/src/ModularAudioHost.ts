@@ -291,6 +291,31 @@ export class ModularAudioHost {
     else this.pendingRegistrations.push(send);
   }
 
+  loadOneshotSampleSlot(
+    nodeId: string,
+    slotIndex: number,
+    totalSlots: number,
+    samples: Float32Array
+  ): void {
+    const send = () => {
+      const copy = new Float32Array(samples);
+      this.workletNode?.port.postMessage(
+        { type: 'LOAD_SAMPLE_SLOT', nodeId, slotIndex, totalSlots, samples: copy },
+        [copy.buffer]
+      );
+    };
+    if (this.workletNode) send();
+    else this.pendingRegistrations.push(send);
+  }
+
+  clearOneshotSample(nodeId: string): void {
+    const send = () => {
+      this.workletNode?.port.postMessage({ type: 'CLEAR_SAMPLE', nodeId });
+    };
+    if (this.workletNode) send();
+    else this.pendingRegistrations.push(send);
+  }
+
   stopAudition(): void {
     const src = this.activeAuditionSource;
     const gain = this.activeAuditionGain;

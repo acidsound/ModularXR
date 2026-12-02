@@ -9,10 +9,13 @@ export interface SampleBrowserCardData {
   label: string;
   packTitle: string;
   sourceUri: string;
+  familyBaseUri?: string;
   category: SampleCategoryId;
   durationMs?: number;
   peaks: number[];
   builtinBank?: number;
+  variantCount?: number;
+  activeVariantIndex?: number;
 }
 
 export type SampleBrowserNavAction = 'prev' | 'next' | 'toggle_preview' | 'add_github' | 'close';
@@ -59,12 +62,27 @@ function makeSampleCardTexture(
   const canvas = createTextCanvas(320, 124, 0.215 / 0.080);
   const ctx = canvas.getContext('2d')!;
   const accent = categoryAccent(item.category);
+  const variantCount = item.variantCount ?? 1;
+  const isMultiVar = variantCount > 1;
 
+  // Stacked-folder back layer signifier for multi-variant Strudel banks
+  if (isMultiVar) {
+    ctx.fillStyle = '#0D121A';
+    ctx.strokeStyle = active ? '#2ED57388' : hovered ? `${accent}88` : '#334155';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(10, 10, 306, 110, 12);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  const cardW = isMultiVar ? 304 : 312;
+  const cardH = isMultiVar ? 108 : 116;
   ctx.fillStyle = active ? '#1E2D3D' : hovered ? '#1B2433' : '#121822';
   ctx.strokeStyle = active ? '#2ED573' : hovered ? accent : '#283345';
   ctx.lineWidth = active || hovered ? 5 : 3;
   ctx.beginPath();
-  ctx.roundRect(4, 4, 312, 116, 12);
+  ctx.roundRect(4, 4, cardW, cardH, 12);
   ctx.fill();
   ctx.stroke();
 
@@ -72,30 +90,36 @@ function makeSampleCardTexture(
   ctx.fillStyle = accent;
   ctx.fillRect(14, 14, 6, 36);
 
-  // Sample name
+  // Sample name (shows :index when multi-variant bank is active or loaded)
+  const activeIdx = item.activeVariantIndex ?? 0;
+  const displayTitle = isMultiVar && (active || item.peaks.length > 0)
+    ? `${item.label} :${activeIdx}`
+    : item.label;
   ctx.fillStyle = '#F8FAFC';
   ctx.font = textFont(800, 21);
   ctx.textBaseline = 'middle';
-  drawText(ctx, item.label, 28, 26, 214);
+  drawText(ctx, displayTitle, 28, 26, 178);
 
-  // Pack badge + duration
-  ctx.fillStyle = accent;
+  // Pack / variant count badge
+  ctx.fillStyle = active && isMultiVar ? '#2ED573' : accent;
   ctx.font = textFont(700, 14);
   ctx.textAlign = 'right';
-  const durStr = item.durationMs ? `${item.durationMs}ms` : item.packTitle;
-  drawText(ctx, `${item.packTitle} · ${durStr}`, 304, 26, 110);
+  const badgeText = isMultiVar
+    ? (active ? `:${activeIdx}/${variantCount} · NEXT` : `${item.packTitle} · ${variantCount} VARS`)
+    : `${item.packTitle}${item.durationMs ? ` · ${item.durationMs}ms` : ''}`;
+  drawText(ctx, badgeText, cardW - 8, 26, 124);
   ctx.textAlign = 'left';
 
   // 24-bar mini waveform silhouette (flat baseline until sample audio is actually loaded)
   const waveX = 16;
-  const waveY = 86;
-  const waveW = 288;
+  const waveY = isMultiVar ? 82 : 86;
+  const waveW = cardW - 24;
   if (item.peaks.length === 0) {
     ctx.fillStyle = hovered || active ? `${accent}88` : '#334155';
     ctx.fillRect(waveX, waveY - 1, waveW, 2);
   } else {
     const peaks = item.peaks;
-    const maxBarH = 44;
+    const maxBarH = 42;
     const barW = Math.max(4, Math.floor(waveW / peaks.length) - 3);
     const step = waveW / peaks.length;
 
@@ -154,7 +178,7 @@ export class SampleBrowser3D {
   private hoveredCategory: SampleBrowserCategory | null = null;
   private hoveredCardIdx = -1;
   private hoveredNav: SampleBrowserNavAction | null = null;
-  private statusText = 'CLICK / TRIGGER TO AUDITION & LOAD';
+  private statusText = 'CLICK TO LOAD · RE-CLICK TO STEP :0..:N';
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -434,6 +458,13 @@ export class SampleBrowser3D {
     });
   }
 
+  private isCardActive(item: SampleBrowserCardData): boolean {
+    if (!this.activeSourceUri) return false;
+    if (item.sourceUri === this.activeSourceUri) return true;
+    if (item.familyBaseUri && this.activeSourceUri.startsWith(`${item.familyBaseUri}:`)) return true;
+    return false;
+  }
+
   private refreshCards(previousHover?: number): void {
     const list = this.filteredItems;
     const start = this.page * CARDS_PER_PAGE;
@@ -451,7 +482,7 @@ export class SampleBrowser3D {
       mesh.userData = { sampleCardIndex: idx };
       const mat = mesh.material as THREE.MeshBasicMaterial;
       mat.map?.dispose();
-      mat.map = makeSampleCardTexture(item, idx === this.hoveredCardIdx, item.sourceUri === this.activeSourceUri);
+      mat.map = makeSampleCardTexture(item, idx === this.hoveredCardIdx, this.isCardActive(item));
       mat.needsUpdate = true;
     }
   }

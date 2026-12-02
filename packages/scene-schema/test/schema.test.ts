@@ -119,5 +119,13 @@ describe('scene-schema', () => {
     for (const desc of MODULE_CATALOG) {
       expect(coveredTutorialModules.has(desc.typeId), `Module ${desc.typeId} missing from tutorial curriculum`).toBe(true);
     }
+
+    // Lesson 06 must demonstrate Strudel multi-bank snare/hi-hat + live VAR CV modulation
+    const l06 = getScenePresetById('preset_tut_06_drum_kit')!.createScene();
+    const hatMod = l06.modules.find((m) => m.id === 'hat_1');
+    const snareMod = l06.modules.find((m) => m.id === 'snare_1');
+    expect(hatMod?.sampleSource).toContain('#hh:');
+    expect(snareMod?.sampleSource).toContain('#808sd:');
+    expect(l06.cables.some((c) => c.toNode === 'hat_1' && c.toPort === 'var_cv')).toBe(true);
   });
 });

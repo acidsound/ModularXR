@@ -1,7 +1,10 @@
 import {
   FaustModuleCompiler,
+  MAX_SAMPLER_PREFETCH_SAMPLES,
+  MAX_SAMPLER_SLOTS,
   ModularAudioHost,
   SamplePackLoader,
+  computeSlotWindow,
   createEmptyTelemetryFrame
 } from '@modularxr/audio-host';
 import type { MxPluginManifest } from '@modularxr/plugin-sdk';
@@ -137,11 +140,199 @@ function writeSavedScene(sc: MxrScene): string {
   return `SAVED "${label}" (${badge})`;
 }
 
+const BUILTIN_SAMPLER_NAMES = ['KICK', 'SNARE', 'HAT', 'CHORD'] as const;
+const samplerSlotWindows = new Map<string, { familyBaseUri: string; startIndex: number; totalSlots: number }>();
+const samplerPrefetchSeq = new Map<string, number>();
+const samplerVarSeq = new Map<string, number>();
+
+function hasVarCvPatched(sc: MxrScene, nodeId: string): boolean {
+  return sc.cables.some((c) => c.toNode === nodeId && c.toPort === 'var_cv');
+}
+
+function formatSamplerBadge(mod: MxrModuleNode): string {
+  if (!mod.sampleSource || mod.sampleSource.startsWith('builtin:')) {
+    const idx = Math.max(0, Math.min(3, Math.round((mod.params.bank ?? 0) * 3)));
+    return BUILTIN_SAMPLER_NAMES[idx] ?? 'KICK';
+  }
+  const fam = sampleLoader.getFamilyForSourceUri(mod.sampleSource);
+  if (fam) {
+    return fam.variantCount > 1
+      ? `${fam.item.label}:${fam.variantCount}`
+      : fam.item.label;
+  }
+  const frag = mod.sampleSource.split('#')[1];
+  const soundName = frag ? (frag.split(':')[0] ?? frag) : (mod.sampleSource.split('/').pop() ?? 'SAMPLE');
+  return soundName.toUpperCase().slice(0, 14);
+}
+
+function formatSamplerVarReadout(nodeId: string, normalized: number): string | null {
+  const mod = scene.modules.find((m) => m.id === nodeId);
+  if (!mod || mod.typeId !== 'OneshotSampler') return null;
+  if (!mod.sampleSource || mod.sampleSource.startsWith('builtin:')) {
+    const idx = Math.max(0, Math.min(3, Math.round(normalized * 3)));
+    return BUILTIN_SAMPLER_NAMES[idx] ?? 'KICK';
+  }
+  const fam = sampleLoader.getFamilyForSourceUri(mod.sampleSource);
+  if (fam) {
+    if (fam.variantCount <= 1) return fam.item.label;
+    const win = samplerSlotWindows.get(nodeId);
+    const cvActive =
+      hasVarCvPatched(scene, nodeId) &&
+      win &&
+      win.familyBaseUri === (fam.item.familyBaseUri ?? fam.item.id);
+    const idx = cvActive
+      ? win.startIndex + Math.round(normalized * Math.max(0, win.totalSlots - 1))
+      : Math.round(normalized * (fam.variantCount - 1));
+    return `${fam.item.label} :${idx} / ${fam.variantCount}`;
+  }
+  const frag = mod.sampleSource.split('#')[1];
+  const soundName = frag ? (frag.split(':')[0] ?? frag) : 'VAR';
+  return `${soundName.toUpperCase()} ${Math.round(normalized * 100)}%`;
+}
+
+async function prefetchSamplerFamilySlots(nodeId: string): Promise<void> {
+  const mod = scene.modules.find((m) => m.id === nodeId);
+  if (!mod || mod.typeId !== 'OneshotSampler' || !mod.sampleSource || mod.sampleSource.startsWith('builtin:')) {
+    return;
+  }
+  let fam = sampleLoader.getFamilyForSourceUri(mod.sampleSource);
+  if (!fam) {
+    try {
+      await sampleLoader.resolveSampleUri(mod.sampleSource, host.context);
+      fam = sampleLoader.getFamilyForSourceUri(mod.sampleSource);
+    } catch {
+      return;
+    }
+  }
+  if (!fam || fam.variantCount <= 1) return;
+
+  const { item, variantIndex, variantCount } = fam;
+  const familyBaseUri = item.familyBaseUri ?? item.id;
+  const win = computeSlotWindow(variantCount, variantIndex, MAX_SAMPLER_SLOTS);
+  const reqId = (samplerPrefetchSeq.get(nodeId) ?? 0) + 1;
+  samplerPrefetchSeq.set(nodeId, reqId);
+  samplerSlotWindows.set(nodeId, { familyBaseUri, startIndex: win.startIndex, totalSlots: win.totalSlots });
+
+  // Align VAR dial to the anchor slot inside the active multi-slot window
+  const anchorSlot = variantIndex - win.startIndex;
+  const alignedNorm = win.totalSlots > 1 ? anchorSlot / (win.totalSlots - 1) : 0;
+  mod.params.bank = alignedNorm;
+  host.setParam(nodeId, 'bank', alignedNorm);
+  stage.syncControlVisual(nodeId, 'bank', alignedNorm);
+
+  // Order slots so the active anchor loads FIRST, then neighbors outward
+  const orderedSlots = win.indices
+    .map((varIdx, slotIdx) => ({ varIdx, slotIdx, dist: Math.abs(varIdx - variantIndex) }))
+    .sort((a, b) => a.dist - b.dist);
+
+  let totalSamplesLoaded = 0;
+  let loadedCount = 0;
+  statusReadout.textContent = `${nodeId.toUpperCase()}: PRELOADING ${item.label} BANK (${win.totalSlots} VARS)…`;
+
+  for (const { varIdx, slotIdx } of orderedSlots) {
+    if (samplerPrefetchSeq.get(nodeId) !== reqId) return;
+    try {
+      const res = await sampleLoader.decodeFamilyVariant(item, varIdx, host.context);
+      if (!res || samplerPrefetchSeq.get(nodeId) !== reqId) return;
+      if (loadedCount > 0 && totalSamplesLoaded + res.decoded.samples.length > MAX_SAMPLER_PREFETCH_SAMPLES) {
+        break;
+      }
+      totalSamplesLoaded += res.decoded.samples.length;
+      loadedCount++;
+      host.loadOneshotSampleSlot(nodeId, slotIdx, win.totalSlots, res.decoded.samples);
+    } catch {
+      // Skip failed variant cleanly; DSP falls back to nearest populated slot
+    }
+  }
+
+  if (samplerPrefetchSeq.get(nodeId) === reqId) {
+    statusReadout.textContent = `${nodeId.toUpperCase()}: ${item.label} BANK READY (${loadedCount}/${win.totalSlots} VARS) · VAR CV`;
+  }
+}
+
+function hydrateSceneSamplers(sc: MxrScene): void {
+  samplerSlotWindows.clear();
+  for (const mod of sc.modules) {
+    if (mod.typeId !== 'OneshotSampler') continue;
+    if (!mod.sampleSource || mod.sampleSource.startsWith('builtin:')) {
+      stage.updateSamplerBadge(mod.id, formatSamplerBadge(mod));
+      continue;
+    }
+    const uri = mod.sampleSource;
+    const nodeId = mod.id;
+    void sampleLoader.resolveSampleUri(uri, host.context).then((res) => {
+      if (!res?.decoded) return;
+      const curMod = scene.modules.find((m) => m.id === nodeId);
+      if (!curMod || curMod.sampleSource !== uri) return;
+      stage.updateSamplerBadge(nodeId, formatSamplerBadge(curMod));
+      if (!host.running) return;
+      if (hasVarCvPatched(scene, nodeId) && res.variantCount > 1) {
+        void prefetchSamplerFamilySlots(nodeId);
+      } else {
+        host.loadOneshotSample(nodeId, res.decoded.samples);
+      }
+    }).catch(() => {});
+  }
+}
+
+function handleSamplerVarDialChange(nodeId: string, normalized: number): void {
+  const mod = scene.modules.find((m) => m.id === nodeId);
+  if (!mod || mod.typeId !== 'OneshotSampler') return;
+
+  if (!mod.sampleSource || mod.sampleSource.startsWith('builtin:')) {
+    const idx = Math.max(0, Math.min(3, Math.round(normalized * 3)));
+    const label = BUILTIN_SAMPLER_NAMES[idx] ?? 'KICK';
+    if (mod.sampleSource?.startsWith('builtin:')) {
+      mod.sampleSource = `builtin:${label.toLowerCase()}`;
+    }
+    stage.updateSamplerBadge(nodeId, label);
+    return;
+  }
+
+  const fam = sampleLoader.getFamilyForSourceUri(mod.sampleSource);
+  if (!fam || fam.variantCount <= 1) return;
+
+  const win = samplerSlotWindows.get(nodeId);
+  const cvActive = hasVarCvPatched(scene, nodeId) && win && win.familyBaseUri === (fam.item.familyBaseUri ?? fam.item.id);
+  const targetIdx = cvActive
+    ? win.startIndex + Math.round(normalized * Math.max(0, win.totalSlots - 1))
+    : Math.round(normalized * (fam.variantCount - 1));
+
+  if (targetIdx === fam.variantIndex) return;
+  const targetRef = fam.item.variants?.[targetIdx];
+  if (!targetRef) return;
+
+  mod.sampleSource = targetRef.sourceUri;
+  stage.updateSamplerBadge(nodeId, `${fam.item.label}:${fam.variantCount}`);
+  if (stage.sampleBrowser3D.isOpen && stage.sampleBrowser3D.currentTargetNodeId === nodeId) {
+    stage.sampleBrowser3D.setActiveSourceUri(targetRef.sourceUri);
+  }
+  statusReadout.textContent = `${nodeId.toUpperCase()}: ${fam.item.label} :${targetIdx} / ${fam.variantCount}`;
+
+  // When VAR CV window is already loaded in WASM, DSP switches instantaneously without re-upload!
+  if (cvActive) return;
+
+  const reqId = (samplerVarSeq.get(nodeId) ?? 0) + 1;
+  samplerVarSeq.set(nodeId, reqId);
+  void sampleLoader.decodeFamilyVariant(fam.item, targetIdx, host.context).then((res) => {
+    if (!res || samplerVarSeq.get(nodeId) !== reqId) return;
+    host.loadOneshotSample(nodeId, res.decoded.samples);
+    if (stage.sampleBrowser3D.isOpen) {
+      stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
+    }
+  }).catch(() => {});
+}
+
 const telemetryFrame = createEmptyTelemetryFrame();
 const stage = new ModularXRStage(canvas, {
   onReadTelemetry: () => host.running && host.readTelemetry(telemetryFrame) ? telemetryFrame : null,
+  onFormatParamValue: (nodeId, paramId, normalized) =>
+    paramId === 'bank' ? formatSamplerVarReadout(nodeId, normalized) : null,
   onParamChange: (nodeId, paramId, normalized) => {
     host.setParam(nodeId, paramId, normalized);
+    if (paramId === 'bank') {
+      handleSamplerVarDialChange(nodeId, normalized);
+    }
     room?.publishLiveParam(nodeId, paramId, normalized);
   },
   onSeqStepChange: (nodeId, row, step, state) => {
@@ -154,11 +345,14 @@ const stage = new ModularXRStage(canvas, {
     host.addNode(scene, nodeId, typeId);
   },
   onModuleRemoved: (nodeId) => {
+    samplerSlotWindows.delete(nodeId);
+    samplerPrefetchSeq.set(nodeId, (samplerPrefetchSeq.get(nodeId) ?? 0) + 1);
     host.removeNode(scene, nodeId);
   },
   onSceneRestored: (restoredScene) => {
     scene = restoredScene;
     host.loadScene(scene);
+    hydrateSceneSamplers(scene);
     publishRoomEdit();
   },
   onOpenSampleBrowser: () => {
@@ -167,7 +361,9 @@ const stage = new ModularXRStage(canvas, {
     void sampleLoader.ensureDefaultPacksLoaded().then((added) => {
       stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
       stage.sampleBrowser3D.setStatusText(
-        added > 0 ? `READY (${sampleLoader.getAllItems().length} SAMPLES) · HOVER TO AUDITION` : 'HOVER TO AUDITION · CLICK TO LOAD'
+        added > 0
+          ? `READY (${sampleLoader.getAllItems().length} BANKS) · CLICK TO LOAD / RE-CLICK :N`
+          : 'CLICK TO LOAD · RE-CLICK ACTIVE BANK TO STEP :0..:N'
       );
     });
   },
@@ -199,24 +395,73 @@ const stage = new ModularXRStage(canvas, {
     const reqId = ++auditionSeq;
     host.stopAudition();
     sampleLoader.markRecent(item.id);
-    mod.sampleSource = item.sourceUri;
+
+    // Case 1: Built-in 4-voice synth bank (instant 0ms switching + VAR dial & VAR CV across all 4)
     if (item.builtinBank !== undefined) {
+      samplerSlotWindows.delete(nodeId);
+      samplerPrefetchSeq.set(nodeId, (samplerPrefetchSeq.get(nodeId) ?? 0) + 1);
+      mod.sampleSource = item.sourceUri;
       const bankNorm = item.builtinBank / 3;
       mod.params.bank = bankNorm;
+      host.clearOneshotSample(nodeId);
       host.setParam(nodeId, 'bank', bankNorm);
+      stage.syncControlVisual(nodeId, 'bank', bankNorm);
+      stage.updateSamplerBadge(nodeId, BUILTIN_SAMPLER_NAMES[item.builtinBank] ?? 'KICK');
+      stage.sampleBrowser3D.setActiveSourceUri(item.sourceUri);
+      void sampleLoader.decodeSample(item, host.context).then((decoded) => {
+        if (!decoded) return;
+        if (reqId === auditionSeq) {
+          host.auditionSample(decoded.samples, decoded.sampleRate);
+        }
+        stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
+        stage.sampleBrowser3D.setStatusText(`LOADED: ${item.label} (${decoded.durationMs}ms)`);
+        publishRoomEdit();
+        statusReadout.textContent = `SAMPLER ${nodeId}: ${item.label}`;
+      });
+      return;
     }
-    stage.sampleBrowser3D.setStatusText(`LOADING ${item.label}…`);
-    void sampleLoader.decodeSample(item, host.context).then((decoded) => {
-      if (!decoded) return;
-      host.loadOneshotSample(nodeId, decoded.samples);
-      if (reqId === auditionSeq) {
-        host.auditionSample(decoded.samples, decoded.sampleRate);
+
+    // Case 2: Strudel / Remote Sound Family (1st click loads active variant; re-click steps :0 -> :1 -> :2...)
+    const variantCount = Math.max(1, item.variants?.length ?? item.variantCount ?? 1);
+    const familyBaseUri = item.familyBaseUri ?? item.id;
+    const prevFam = mod.sampleSource ? sampleLoader.getFamilyForSourceUri(mod.sampleSource) : null;
+    const isSameFamily = prevFam && (prevFam.item.familyBaseUri ?? prevFam.item.id) === familyBaseUri;
+    const targetIdx = isSameFamily && variantCount > 1
+      ? (prevFam.variantIndex + 1) % variantCount
+      : (item.activeVariantIndex ?? 0);
+
+    const tagPreview = variantCount > 1 ? `${item.label}:${targetIdx}/${variantCount}` : item.label;
+    stage.sampleBrowser3D.setStatusText(`LOADING ${tagPreview}…`);
+
+    void sampleLoader.decodeFamilyVariant(item, targetIdx, host.context).then((res) => {
+      if (!res) return;
+      mod.sampleSource = res.variant.sourceUri;
+      stage.sampleBrowser3D.setActiveSourceUri(res.variant.sourceUri);
+
+      if (hasVarCvPatched(scene, nodeId) && variantCount > 1) {
+        void prefetchSamplerFamilySlots(nodeId);
+      } else {
+        samplerSlotWindows.delete(nodeId);
+        samplerPrefetchSeq.set(nodeId, (samplerPrefetchSeq.get(nodeId) ?? 0) + 1);
+        const bankNorm = variantCount > 1 ? targetIdx / (variantCount - 1) : 0;
+        mod.params.bank = bankNorm;
+        host.loadOneshotSample(nodeId, res.decoded.samples);
+        host.setParam(nodeId, 'bank', bankNorm);
+        stage.syncControlVisual(nodeId, 'bank', bankNorm);
       }
-      stage.loadScene(scene, false);
+
+      if (reqId === auditionSeq) {
+        host.auditionSample(res.decoded.samples, res.decoded.sampleRate);
+      }
+      stage.updateSamplerBadge(nodeId, formatSamplerBadge(mod));
       stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
-      stage.sampleBrowser3D.setStatusText(`LOADED: ${item.label} (${decoded.durationMs}ms)`);
+      stage.sampleBrowser3D.setStatusText(
+        variantCount > 1
+          ? `LOADED ${tagPreview} (${res.decoded.durationMs}ms) · CLICK AGAIN FOR NEXT`
+          : `LOADED ${item.label} (${res.decoded.durationMs}ms)`
+      );
       publishRoomEdit();
-      statusReadout.textContent = `SAMPLER ${nodeId}: ${item.label}`;
+      statusReadout.textContent = `SAMPLER ${nodeId}: ${tagPreview}`;
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : 'Sample load failed';
       stage.sampleBrowser3D.setStatusText(`ERROR: ${msg}`);
@@ -227,8 +472,8 @@ const stage = new ModularXRStage(canvas, {
     stage.sampleBrowser3D.setStatusText(`FETCHING ${rawHandle}…`);
     void sampleLoader.loadPack(rawHandle).then((added) => {
       stage.sampleBrowser3D.setCatalog(sampleLoader.getAllItems(), sampleLoader.getRecentItems());
-      stage.sampleBrowser3D.setStatusText(`ADDED ${added} SAMPLES FROM ${rawHandle.toUpperCase()}`);
-      statusReadout.textContent = `LOADED SAMPLE PACK: ${rawHandle} (+${added})`;
+      stage.sampleBrowser3D.setStatusText(`ADDED ${added} BANKS FROM ${rawHandle.toUpperCase()}`);
+      statusReadout.textContent = `LOADED SAMPLE PACK: ${rawHandle} (+${added} BANKS)`;
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : 'Could not load repo';
       stage.sampleBrowser3D.setStatusText(`REPO ERROR: ${msg}`);
@@ -261,6 +506,7 @@ const stage = new ModularXRStage(canvas, {
       return false;
     }
     await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
+    hydrateSceneSamplers(scene);
     audioBtn.textContent = '■';
     return true;
   },
@@ -284,6 +530,7 @@ const stage = new ModularXRStage(canvas, {
   onRequestShareScene: (sc) => { void openShareDrawer(sc); },
   onRequestPanic: (sc) => {
     host.panic(sc);
+    hydrateSceneSamplers(sc);
   },
   onRequestHistoryStep: (direction) => room?.stepHistory(direction),
   onHistoryChange: (canUndo, canRedo) => {
@@ -302,6 +549,9 @@ const stage = new ModularXRStage(canvas, {
       cable.toPort,
       cable.polyChannels
     );
+    if (cable.toPort === 'var_cv') {
+      void prefetchSamplerFamilySlots(cable.toNode);
+    }
   },
   onCableDisconnect: (cableId) => {
     host.disconnectCable(cableId);
@@ -357,6 +607,7 @@ audioBtn.addEventListener('click', async () => {
       stage.clearTelemetry();
     } else {
       await host.start(scene, { workletUrl: WORKLET_URL, wasmUrl: WASM_URL });
+      hydrateSceneSamplers(scene);
       audioBtn.textContent = '■';
       stage.setAudioPlayingState(true);
     }

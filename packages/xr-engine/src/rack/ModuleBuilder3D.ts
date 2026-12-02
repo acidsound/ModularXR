@@ -408,6 +408,10 @@ export class ModuleBuilder3D {
   readonly movableModules = new Map<string, MovableModule3D>();
   readonly moduleGrabMeshes: THREE.Object3D[] = [];
   readonly samplerTriggerMeshes: THREE.Mesh[] = [];
+  private readonly samplerBadgeEntries = new Map<
+    string,
+    { mesh: THREE.Mesh; darkInk: boolean; widthM: number; heightM: number }
+  >();
   readonly speakers: Array<{ nodeId: string; cone: THREE.Object3D; root: THREE.Object3D }> = [];
   readonly seqNodes: Array<{ nodeId: string; nodeIndex: number; lastActiveStep: number }> = [];
   readonly vuLadders: Array<{
@@ -491,6 +495,7 @@ export class ModuleBuilder3D {
     this.movableModules.clear();
     this.moduleGrabMeshes.length = 0;
     this.samplerTriggerMeshes.length = 0;
+    this.samplerBadgeEntries.clear();
     this.speakers.length = 0;
     this.seqNodes.length = 0;
     this.vuLadders.length = 0;
@@ -788,7 +793,8 @@ export class ModuleBuilder3D {
               colHex,
               p.stateLabels,
               el.scale,
-              0.0042
+              0.0042,
+              Boolean(p.invertLed)
             );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -797,24 +803,30 @@ export class ModuleBuilder3D {
 
     if (mod.typeId === 'MatrixMixer') {
       const labelX = layout.elements.find((element) => element.id === 'cross_tilt')!.x;
-      for (const [label, jackId] of [['IN', 'in_1'], ['OUT', 'out_a']] as const) {
-        const jackY = layout.elements.find((element) => element.id === jackId)!.y;
-        const rowLabel = createOperationalLabelMesh(label, darkInk, 0.036, 0.014, this.activeSkinId === 'neon_preview');
-        rowLabel.position.set(labelX, jackY, 0.0048);
-        group.add(rowLabel);
-      }
+      const ioLabel = createOperationalLabelMesh('IN ↑  OUT ↓', darkInk, 0.068, 0.013, this.activeSkinId === 'neon_preview');
+      ioLabel.position.set(labelX, -0.090, 0.0048);
+      group.add(ioLabel);
     }
 
     // Center VU ladder in dedicated gap between left/right dial columns on StereoDelayReverb
     if (mod.typeId === 'OneshotSampler') {
       const sampleTag = mod.sampleSource
-        ? (mod.sampleSource.split('#')[1] ?? mod.sampleSource.split('/').pop() ?? 'SAMPLE').toUpperCase().slice(0, 14)
+        ? (() => {
+            if (mod.sampleSource.startsWith('builtin:')) {
+              return mod.sampleSource.slice('builtin:'.length).toUpperCase().slice(0, 14);
+            }
+            const frag = mod.sampleSource.split('#')[1];
+            const soundName = frag ? (frag.split(':')[0] ?? frag) : (mod.sampleSource.split('/').pop() ?? 'SAMPLE');
+            return soundName.toUpperCase().slice(0, 14);
+          })()
         : (['KICK', 'SNARE', 'HAT', 'CHORD'][Math.round((mod.params.bank ?? 0) * 3)] ?? 'KICK');
+      const pillW = Math.min(0.118, panelW * 0.84);
+      const pillH = 0.015;
       const pill = createOperationalLabelMesh(
         `▸ ${sampleTag}`,
         darkInk,
-        Math.min(0.118, panelW * 0.84),
-        0.015,
+        pillW,
+        pillH,
         this.activeSkinId === 'neon_preview',
         true
       );
@@ -822,6 +834,7 @@ export class ModuleBuilder3D {
       pill.userData = { samplerBrowserNodeId: mod.id };
       group.add(pill);
       this.samplerTriggerMeshes.push(pill);
+      this.samplerBadgeEntries.set(mod.id, { mesh: pill, darkInk, widthM: pillW, heightM: pillH });
     }
 
     if (mod.typeId === 'StereoDelayReverb') {
@@ -1439,7 +1452,8 @@ export class ModuleBuilder3D {
     colorHex: string,
     stateLabels?: readonly string[],
     scale = 1.0,
-    zOffset = 0.0042
+    zOffset = 0.0042,
+    invertLed = false
   ): InteractiveControl3D {
     const btnGroup = new THREE.Group();
     btnGroup.position.set(x, y, zOffset);
@@ -1447,7 +1461,7 @@ export class ModuleBuilder3D {
 
     const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
     const stateIdx = Math.round(initial * (steps - 1));
-    const initLit = stateIdx > 0;
+    const initLit = invertLed ? stateIdx === 0 : stateIdx > 0;
     const stateColor =
       steps > 2 && initLit
         ? STUDIO_PALETTE_5[(stateIdx - 1) % STUDIO_PALETTE_5.length]!.hex
@@ -1469,9 +1483,11 @@ export class ModuleBuilder3D {
     parent.add(btnGroup);
 
     let customHex = colorHex;
+    let lastNorm = initial;
     const updateVisual = (norm: number) => {
+      lastNorm = norm;
       const idx = Math.round(norm * (steps - 1));
-      const lit = idx > 0;
+      const lit = invertLed ? idx === 0 : idx > 0;
       const col =
         steps > 2 && lit
           ? STUDIO_PALETTE_5[(idx - 1) % STUDIO_PALETTE_5.length]!.hex
@@ -1503,7 +1519,7 @@ export class ModuleBuilder3D {
       updateVisual,
       setColor: (hex: string) => {
         customHex = hex;
-        updateVisual(initial);
+        updateVisual(lastNorm);
       }
     };
   }
@@ -1707,5 +1723,23 @@ export class ModuleBuilder3D {
       const mod = this.moduleById.get(sp.nodeId) ?? scene.modules.find((m) => m.id === sp.nodeId);
       sp.update(timeSec, portVoltages, mod?.params ?? {});
     }
+  }
+
+  updateSamplerBadge(nodeId: string, sampleTag: string): void {
+    const entry = this.samplerBadgeEntries.get(nodeId);
+    if (!entry || typeof document === 'undefined') return;
+    const labelText = `▸ ${sampleTag.toUpperCase().slice(0, 14)}`;
+    const previewFont = this.activeSkinId === 'neon_preview';
+    const canvas = createTextCanvas(256, 64, entry.widthM / entry.heightM);
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = entry.darkInk ? '#12151B' : '#EEF2F7';
+    ctx.font = textFont(previewFont ? 700 : 800, 38);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    drawText(ctx, labelText, 128, 33, 246);
+    const mat = entry.mesh.material as THREE.MeshBasicMaterial;
+    mat.map?.dispose();
+    mat.map = createTextTexture(canvas);
+    mat.needsUpdate = true;
   }
 }

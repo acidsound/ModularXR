@@ -78,8 +78,16 @@ export function computeModulePanelLayout(desc: ModuleDescriptor, panelW: number)
       elements.push({ id: f.id, kind: 'fader', x, y: 0.018, halfW: 0.028, halfH: 0.071, scale: 1 });
     });
     if (mixer) {
-      elements.push({ id: 'cross_tilt', kind: 'dial', x: 0.127, y: 0.049, halfW: 0.030, halfH: 0.03, scale: 0.85 });
-      elements.push({ id: 'bipolar_mode', kind: 'led_button', x: 0.127, y: -0.018, halfW: 0.022, halfH: 0.017, scale: 0.92 });
+      // Right-hand cable-free master column (x in [+0.092..+0.162], 28mm clear of IN 4 / OUT D plugs!)
+      elements.push({ id: 'cross_tilt', kind: 'dial', x: 0.127, y: 0.058, halfW: 0.028, halfH: 0.028, scale: 0.85 });
+      elements.push({ id: 'bipolar_mode', kind: 'led_button', x: 0.127, y: 0.011, halfW: 0.022, halfH: 0.014, scale: 0.85 });
+      // 2x2 Per-Channel Live Mute Matrix (M1..M4) strictly isolated from bottom patch cables
+      elements.push(
+        { id: 'mute_1', kind: 'led_button', x: 0.106, y: -0.024, halfW: 0.014, halfH: 0.013, scale: 0.80 },
+        { id: 'mute_2', kind: 'led_button', x: 0.148, y: -0.024, halfW: 0.014, halfH: 0.013, scale: 0.80 },
+        { id: 'mute_3', kind: 'led_button', x: 0.106, y: -0.056, halfW: 0.014, halfH: 0.013, scale: 0.80 },
+        { id: 'mute_4', kind: 'led_button', x: 0.148, y: -0.056, halfW: 0.014, halfH: 0.013, scale: 0.80 }
+      );
       const inputs = desc.ports.filter((port) => port.direction === 'input');
       const outputs = desc.ports.filter((port) => port.direction === 'output');
       faderStrips.forEach(({ x }, i) => {
@@ -127,14 +135,22 @@ export function computeModulePanelLayout(desc: ModuleDescriptor, panelW: number)
     solidStrips.push({ x: 0, width: panelW });
 
     // Strictly bounded dial zone: y in [+0.012, +0.064] (NEVER enters button/jack zones!)
-    const nDials = dials.length;
+    // On OneshotSampler, group START / VAR / DECAY on top row right under the sample label,
+    // with PITCH / DRIVE on the second row for direct visual association with the sample bank.
+    const orderedDials =
+      desc.typeId === 'OneshotSampler'
+        ? (['start', 'bank', 'decay', 'pitch', 'drive']
+            .map((id) => dials.find((d) => d.id === id))
+            .filter((d): d is (typeof dials)[number] => Boolean(d)))
+        : dials;
+    const nDials = orderedDials.length;
     const cols = nDials >= 5 ? 3 : Math.min(2, Math.max(1, nDials));
     const rows = Math.ceil(nDials / cols);
     const isNarrow = panelW < 0.125 || cols === 3;
     const dialScale = cols === 3 ? 0.70 : isNarrow ? 0.74 : 0.82;
     const hasCenterVu = desc.typeId === 'StereoDelayReverb';
 
-    dials.forEach((d, i) => {
+    orderedDials.forEach((d, i) => {
       const row = Math.floor(i / cols);
       const colInRow = i % cols;
       const itemsInThisRow = row === rows - 1 ? nDials - row * cols : cols;

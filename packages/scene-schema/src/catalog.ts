@@ -16,6 +16,7 @@ export interface ModuleParamDescriptor {
   primary?: boolean;
   steps?: number;
   stateLabels?: readonly string[];
+  invertLed?: boolean;
   formatValue?: (norm: number) => string;
 }
 
@@ -296,13 +297,17 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'row3_mix', label: 'ROW C', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
       { id: 'row4_mix', label: 'ROW D', kind: 'fader', defaultNorm: 0.6, formatValue: (n) => (n <= 0.001 ? '-∞ dB' : `${(20 * Math.log10(n)).toFixed(1)} dB`) },
       { id: 'cross_tilt', label: 'CROSS', kind: 'dial', defaultNorm: 0.5, bipolar: true, primary: true, formatValue: (n) => `${Math.round((n - 0.5) * 200)}%` },
-      { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['UNI', 'BI'] }
+      { id: 'bipolar_mode', label: 'BIPOLAR', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['UNI', 'BI'] },
+      { id: 'mute_1', label: 'M1', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['ON', 'MUTE'], invertLed: true },
+      { id: 'mute_2', label: 'M2', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['ON', 'MUTE'], invertLed: true },
+      { id: 'mute_3', label: 'M3', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['ON', 'MUTE'], invertLed: true },
+      { id: 'mute_4', label: 'M4', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['ON', 'MUTE'], invertLed: true }
     ]
   },
   {
     typeId: 'OneshotSampler',
     title: 'SAMPLER',
-    description: '4-bank percussive & chord drum voice (Kick, Snare, Hat, Chord) with pitch and analog drive.',
+    description: 'Multi-slot one-shot & Strudel sample bank (Kick, Snare, Hat, Chord or pack :0..:N variants) with VAR CV.',
     hp: 16,
     category: 'core',
     isSpatial: false,
@@ -311,6 +316,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'trig_in', label: 'TRIG', direction: 'input', signalHint: 'gate_trigger' },
       { id: 'voct_in', label: '1V/OCT', direction: 'input', signalHint: 'pitch_1voct' },
       { id: 'vel_in', label: 'VEL', direction: 'input', signalHint: 'unipolar_cv' },
+      { id: 'var_cv', label: 'VAR CV', direction: 'input', signalHint: 'bipolar_cv' },
       { id: 'out', label: 'OUT', direction: 'output', signalHint: 'audio' }
     ],
     params: [
@@ -318,7 +324,7 @@ export const MODULE_CATALOG: readonly ModuleDescriptor[] = [
       { id: 'start', label: 'START', kind: 'dial', defaultNorm: 0.0, formatValue: (n) => `${Math.round(n * 90)}%` },
       { id: 'decay', label: 'DECAY', kind: 'dial', defaultNorm: 0.72, formatValue: (n) => `${Math.round((0.05 + n * 0.95) * 100)}%` },
       { id: 'drive', label: 'DRIVE', kind: 'dial', defaultNorm: 0.25, formatValue: (n) => `${Math.round(n * 100)}%` },
-      { id: 'bank', label: 'BANK', kind: 'led_button', defaultNorm: 0.0, steps: 4, stateLabels: ['KICK', 'SNARE', 'HAT', 'CHORD'] },
+      { id: 'bank', label: 'VAR', kind: 'dial', defaultNorm: 0.0, formatValue: (n) => ['KICK', 'SNARE', 'HAT', 'CHORD'][Math.round(n * 3)] ?? 'VAR' },
       { id: 'reverse', label: 'REV', kind: 'led_button', defaultNorm: 0.0, steps: 2, stateLabels: ['FWD', 'REV'] }
     ]
   },

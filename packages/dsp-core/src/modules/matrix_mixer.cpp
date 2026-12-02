@@ -12,6 +12,7 @@ struct MatrixMixerState {
     float row_mix[4]{0.78f, 0.65f, 0.60f, 0.60f};
     float cross_tilt = 0.0f;
     bool bipolar = false;
+    bool muted[4]{false, false, false, false};
 };
 
 const MxPortSpec kPorts[] = {
@@ -31,7 +32,11 @@ const MxParamSpec kParams[] = {
     {"row3_mix", "ROW C", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.60f, 0u, 36.0f, 28.0f, 118.0f},
     {"row4_mix", "ROW D", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.60f, 0u, 36.0f, 96.0f, 118.0f},
     {"cross_tilt", "CROSS", MX_CONTROL_DIAL, -1.0f, 1.0f, 0.5f, 0u, 48.0f, 158.0f, 156.0f},
-    {"bipolar_mode", "BIPOLAR", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 22.0f, 158.0f, 102.0f}
+    {"bipolar_mode", "BIPOLAR", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 22.0f, 158.0f, 102.0f},
+    {"mute_1", "M1", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 18.0f, 144.0f, 76.0f},
+    {"mute_2", "M2", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 18.0f, 172.0f, 76.0f},
+    {"mute_3", "M3", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 18.0f, 144.0f, 48.0f},
+    {"mute_4", "M4", MX_CONTROL_LED_BUTTON, 0.0f, 1.0f, 0.0f, 2u, 18.0f, 172.0f, 48.0f}
 };
 
 void* create_fn(double) { return new MatrixMixerState(); }
@@ -51,6 +56,8 @@ void set_param_fn(void* inst, uint32_t idx, float norm) {
         for (uint32_t r = 0; r < 4u; ++r) {
             st->row_mix[r] = st->bipolar ? (st->row_norm[r] - 0.5f) * 2.0f : st->row_norm[r];
         }
+    } else if (idx >= 6u && idx < 10u) {
+        st->muted[idx - 6u] = n >= 0.5f;
     }
 }
 
@@ -73,23 +80,26 @@ void process_fn(
         if (output_poly) output_poly[o] = poly;
     }
 
+    // Channel fader & mute apply pre-matrix so -inf (0.0) or M1..M4 silences that channel on ALL outputs
+    const auto g0 = mx::f32x4::splat(st->muted[0] ? 0.0f : st->row_mix[0]);
+    const auto g1 = mx::f32x4::splat(st->muted[1] ? 0.0f : st->row_mix[1]);
+    const auto g2 = mx::f32x4::splat(st->muted[2] ? 0.0f : st->row_mix[2]);
+    const auto g3 = mx::f32x4::splat(st->muted[3] ? 0.0f : st->row_mix[3]);
+    const auto gc = mx::f32x4::splat(st->cross_tilt * 0.85f);
+    const auto one = mx::f32x4::splat(1.0f);
+
     for (uint32_t i = 0; i < num_frames; ++i) {
         const uint32_t base = i * MX_MAX_POLY_CHANNELS;
-        for (int o = 0; o < 4; ++o) {
-            const float g_diag = st->row_mix[o];
-            const float g_cross = st->cross_tilt * 0.5f;
-            for (uint32_t lane = 0; lane < MX_MAX_POLY_CHANNELS; lane += MX_SIMD_LANES) {
-                const auto v0 = mx::f32x4::load(inputs[0] + base + lane);
-                const auto v1 = mx::f32x4::load(inputs[1] + base + lane);
-                const auto v2 = mx::f32x4::load(inputs[2] + base + lane);
-                const auto v3 = mx::f32x4::load(inputs[3] + base + lane);
-                const auto w0 = mx::f32x4::splat(o == 0 ? g_diag : g_cross);
-                const auto w1 = mx::f32x4::splat(o == 1 ? g_diag : g_cross);
-                const auto w2 = mx::f32x4::splat(o == 2 ? g_diag : g_cross);
-                const auto w3 = mx::f32x4::splat(o == 3 ? g_diag : g_cross);
-                const auto sum = mx::f32x4::soft_clip_12v(v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3);
-                sum.store(outputs[o] + base + lane);
-            }
+        for (uint32_t lane = 0; lane < MX_MAX_POLY_CHANNELS; lane += MX_SIMD_LANES) {
+            const auto s0 = mx::f32x4::load(inputs[0] + base + lane) * g0;
+            const auto s1 = mx::f32x4::load(inputs[1] + base + lane) * g1;
+            const auto s2 = mx::f32x4::load(inputs[2] + base + lane) * g2;
+            const auto s3 = mx::f32x4::load(inputs[3] + base + lane) * g3;
+
+            mx::f32x4::soft_clip_12v(s0 * one + (s1 + s2 + s3) * gc).store(outputs[0] + base + lane);
+            mx::f32x4::soft_clip_12v(s1 * one + (s0 + s2 + s3) * gc).store(outputs[1] + base + lane);
+            mx::f32x4::soft_clip_12v(s2 * one + (s0 + s1 + s3) * gc).store(outputs[2] + base + lane);
+            mx::f32x4::soft_clip_12v(s3 * one + (s0 + s1 + s2) * gc).store(outputs[3] + base + lane);
         }
     }
 }
@@ -97,10 +107,10 @@ void process_fn(
 const MxModuleVTable kVTable = {
     MX_ABI_VERSION,
     "MatrixMixer",
-    20u,
+    38u,
     8u,
     kPorts,
-    6u,
+    10u,
     kParams,
     create_fn,
     destroy_fn,

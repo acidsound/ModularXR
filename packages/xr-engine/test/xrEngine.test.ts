@@ -285,6 +285,12 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     for (const desc of MODULE_CATALOG) {
       expect(auditModuleLayoutCollisions(desc)).toEqual([]);
     }
+    const smpDesc = getModuleDescriptor('OneshotSampler')!;
+    const smpLayout = computeModulePanelLayout(smpDesc, getModuleWidthM('OneshotSampler') - PANEL_GAP_M);
+    const dials = smpLayout.elements.filter((e) => e.kind === 'dial');
+    expect(dials.map((d) => d.id)).toEqual(['start', 'bank', 'decay', 'pitch', 'drive']);
+    expect(dials[1]!.x).toBeCloseTo(0, 5); // VAR centered right beneath sample label
+    expect(dials[0]!.y).toBeGreaterThan(dials[3]!.y); // Top row above bottom row
   });
 
   it('fits four long-throw faders per bank and preserves clearance across the rack seam', () => {

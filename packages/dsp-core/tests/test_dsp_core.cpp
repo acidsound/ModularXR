@@ -212,6 +212,91 @@ int main() {
     g2.process_quantum(b_l.data(), b_r.data(), 256);
     for (size_t i = 0; i < 256; ++i) MX_CHECK(approx_equal(a_l[i], b_l[i], 1e-4f));
 
-    std::printf("ALL 17-MODULE C++20 DSP CORE TESTS PASSED (TELEM_BYTES=%zu)\n", sizeof(mx::MxTelemetrySnapshot));
+    // 7. OneshotSampler multi-slot bank, VAR dial, TRIG-latched VAR CV & clear fallback
+    {
+        mx::PatchGraph og(48000.0);
+        MX_CHECK(og.add_node("clk", "MasterClockDivider") >= 0);
+        MX_CHECK(og.add_node("orb", "SnapshotMorphOrb") >= 0); // Outputs controllable DC 0..10V on x_out!
+        MX_CHECK(og.add_node("smp", "OneshotSampler") >= 0);
+        MX_CHECK(og.connect("oc_trig", "clk", "clk_1x", "smp", "trig_in"));
+        MX_CHECK(og.connect("oc_var", "orb", "x_out", "smp", "var_cv"));
+        og.set_master_output("smp", "out", "out");
+
+        // Populate 2 distinct slots: slot 0 = +0.25 DC pulse, slot 1 = -0.60 DC pulse (512 samples each)
+        std::vector<float> slot0(512, 0.25f);
+        std::vector<float> slot1(512, -0.60f);
+        MX_CHECK(og.load_oneshot_sample_slot("smp", 0, 2, slot0.data(), static_cast<uint32_t>(slot0.size())));
+        MX_CHECK(og.load_oneshot_sample_slot("smp", 1, 2, slot1.data(), static_cast<uint32_t>(slot1.size())));
+        og.set_param("smp", "drive", 0.0f, true);
+        og.set_param("smp", "bank", 0.0f, true);
+        og.set_param("orb", "orb_x", 0.0f, true); // 0V -> slot 0
+
+        std::vector<float> ol(128), orr(128);
+        og.process_quantum(ol.data(), orr.data(), 128);
+        MX_CHECK(ol[16] > 0.1f); // Slot 0 positive
+
+        // Mid-note CV jump to +10V MUST NOT interrupt latched slot 0 playback!
+        og.set_param("orb", "orb_x", 1.0f, true);
+        og.process_quantum(ol.data(), orr.data(), 128);
+        MX_CHECK(ol[16] > 0.1f); // Still cleanly finishing slot 0!
+
+        // Wait until next 16th-note trigger (~5800 samples @ 124 BPM) -> latches slot 1 (-0.60)!
+        bool saw_slot1 = false;
+        for (int q = 0; q < 80; ++q) {
+            og.process_quantum(ol.data(), orr.data(), 128);
+            for (float s : ol) {
+                if (s < -0.25f) saw_slot1 = true;
+            }
+        }
+        MX_CHECK(saw_slot1);
+
+        // Clearing custom PCM restores built-in 4-voice synth cleanly
+        MX_CHECK(og.clear_oneshot_sample("smp"));
+        og.process_quantum(ol.data(), orr.data(), 128);
+        for (float s : ol) MX_CHECK(std::isfinite(s));
+    }
+
+    // 8. MatrixMixer pre-fader -inf true silence & M1..M4 channel mutes (zero cross-bus leakage)
+    {
+        mx::PatchGraph mg(48000.0);
+        MX_CHECK(mg.add_node("vco", "WavetableVCO") >= 0);
+        MX_CHECK(mg.add_node("mix", "MatrixMixer") >= 0);
+        MX_CHECK(mg.connect("mc1", "vco", "out", "mix", "in_1"));
+        mg.set_master_output("mix", "out_a", "out_b");
+        mg.set_param("mix", "cross_tilt", 0.9f, true);
+        mg.set_param("mix", "row1_mix", 0.8f, true);
+
+        std::vector<float> ml(256), mr(256);
+        mg.process_quantum(ml.data(), mr.data(), 256);
+        double peakOn = 0.0;
+        for (size_t i = 0; i < 256; ++i) peakOn = std::max(peakOn, std::max<double>(std::abs(ml[i]), std::abs(mr[i])));
+        MX_CHECK(peakOn > 0.1);
+
+        // Pulling row1_mix to 0.0 (-inf) MUST silence BOTH out_a and out_b completely!
+        mg.set_param("mix", "row1_mix", 0.0f, true);
+        mg.process_quantum(ml.data(), mr.data(), 256);
+        for (size_t i = 0; i < 256; ++i) {
+            MX_CHECK(std::abs(ml[i]) < 1e-6f);
+            MX_CHECK(std::abs(mr[i]) < 1e-6f);
+        }
+
+        // Restoring fader to 0.8 and engaging mute_1 MUST also silence both outputs completely!
+        mg.set_param("mix", "row1_mix", 0.8f, true);
+        mg.set_param("mix", "mute_1", 1.0f, true);
+        mg.process_quantum(ml.data(), mr.data(), 256);
+        for (size_t i = 0; i < 256; ++i) {
+            MX_CHECK(std::abs(ml[i]) < 1e-6f);
+            MX_CHECK(std::abs(mr[i]) < 1e-6f);
+        }
+
+        // Unmuting restores exact previous fader level immediately
+        mg.set_param("mix", "mute_1", 0.0f, true);
+        mg.process_quantum(ml.data(), mr.data(), 256);
+        double peakRestored = 0.0;
+        for (size_t i = 0; i < 256; ++i) peakRestored = std::max<double>(peakRestored, std::abs(ml[i]));
+        MX_CHECK(peakRestored > 0.1);
+    }
+
+    std::printf("ALL 19-MODULE C++20 DSP CORE TESTS PASSED (TELEM_BYTES=%zu)\n", sizeof(mx::MxTelemetrySnapshot));
     return 0;
 }

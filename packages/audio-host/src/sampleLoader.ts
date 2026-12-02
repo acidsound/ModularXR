@@ -5,16 +5,27 @@ import {
   type SampleCategoryId
 } from '@modularxr/scene-schema';
 
+export interface SampleVariantRef {
+  index: number;
+  sourceUri: string;
+  url: string;
+  pitchKey?: string;
+}
+
 export interface SampleBrowserItem {
   id: string;
   label: string;
   packTitle: string;
   sourceUri: string;
+  familyBaseUri?: string;
   url?: string;
   category: SampleCategoryId;
   durationMs?: number;
   peaks: number[];
   builtinBank?: number;
+  variantCount?: number;
+  activeVariantIndex?: number;
+  variants?: SampleVariantRef[];
 }
 
 export interface DecodedSampleData {
@@ -136,13 +147,35 @@ export function createBuiltinSampleItems(): SampleBrowserItem[] {
   });
 }
 
+export const MAX_SAMPLER_SLOTS = 16;
+export const MAX_SAMPLER_PREFETCH_SAMPLES = 600_000; // ~2.4 MB float32 PCM budget per sampler
+
+export function computeSlotWindow(
+  variantCount: number,
+  anchorIndex: number,
+  maxSlots = MAX_SAMPLER_SLOTS
+): { startIndex: number; totalSlots: number; indices: number[] } {
+  const safeCount = Math.max(1, variantCount);
+  const totalSlots = Math.min(safeCount, Math.max(1, maxSlots));
+  const clampedAnchor = Math.max(0, Math.min(safeCount - 1, anchorIndex));
+  let startIndex = 0;
+  if (safeCount > totalSlots) {
+    startIndex = Math.max(0, Math.min(safeCount - totalSlots, clampedAnchor - Math.floor(totalSlots / 2)));
+  }
+  const indices: number[] = [];
+  for (let i = 0; i < totalSlots; i++) {
+    indices.push(startIndex + i);
+  }
+  return { startIndex, totalSlots, indices };
+}
+
 export class SamplePackLoader {
   private readonly items: SampleBrowserItem[] = createBuiltinSampleItems();
   private readonly loadedPacks = new Set<string>();
   private readonly decodedCache = new Map<string, DecodedSampleData>();
   private readonly recentIds: string[] = [];
   private decodeCtx: AudioContext | null = null;
-  private maxCacheEntries = 48;
+  private maxCacheEntries = 96;
 
   getAllItems(): SampleBrowserItem[] {
     return this.items;
@@ -235,27 +268,38 @@ export class SamplePackLoader {
 
     const fallbackBase = resolvedManifestUrl.slice(0, resolvedManifestUrl.lastIndexOf('/') + 1);
     const entries = parseStrudelSampleMap(manifest, fallbackBase);
-    const perSoundLimit = 4;
-    const countBySound = new Map<string, number>();
-    let added = 0;
-
+    const grouped = new Map<string, SampleVariantRef[]>();
     for (const entry of entries) {
-      const seen = countBySound.get(entry.sound) ?? 0;
-      if (seen >= perSoundLimit) continue;
-      countBySound.set(entry.sound, seen + 1);
-
-      const sourceUri = `${canonicalBaseUri}#${entry.sound}:${entry.index}`;
-      if (this.items.some((it) => it.sourceUri === sourceUri)) continue;
-
-      const label = `${entry.sound.toUpperCase()}${entry.index > 0 ? ` ${String(entry.index + 1).padStart(2, '0')}` : ''}`;
-      this.items.push({
-        id: sourceUri,
-        label,
-        packTitle,
-        sourceUri,
+      const list = grouped.get(entry.sound) ?? [];
+      list.push({
+        index: entry.index,
+        sourceUri: `${canonicalBaseUri}#${entry.sound}:${entry.index}`,
         url: entry.url,
-        category: inferSampleCategory(entry.sound),
-        peaks: []
+        ...(entry.pitchKey ? { pitchKey: entry.pitchKey } : {})
+      });
+      grouped.set(entry.sound, list);
+    }
+
+    let added = 0;
+    for (const [sound, variants] of grouped.entries()) {
+      variants.sort((a, b) => a.index - b.index);
+      const first = variants[0];
+      if (!first) continue;
+      const familyBaseUri = `${canonicalBaseUri}#${sound}`;
+      if (this.items.some((it) => it.familyBaseUri === familyBaseUri || it.id === familyBaseUri)) continue;
+
+      this.items.push({
+        id: familyBaseUri,
+        label: sound.toUpperCase(),
+        packTitle,
+        sourceUri: first.sourceUri,
+        familyBaseUri,
+        url: first.url,
+        category: inferSampleCategory(sound),
+        peaks: [],
+        variantCount: variants.length,
+        activeVariantIndex: 0,
+        variants
       });
       added++;
     }
@@ -265,22 +309,44 @@ export class SamplePackLoader {
     return added;
   }
 
-  async decodeSample(item: SampleBrowserItem, externalCtx?: AudioContext | null): Promise<DecodedSampleData | null> {
-    if (item.builtinBank !== undefined) {
-      const cachedBuiltin = this.decodedCache.get(item.id);
-      if (cachedBuiltin) return cachedBuiltin;
-      const sr = externalCtx?.sampleRate ?? 48000;
-      const synth = synthesizeBuiltinSample(item.builtinBank, sr);
-      item.peaks = synth.peaks;
-      item.durationMs = synth.durationMs;
-      this.decodedCache.set(item.id, synth);
-      return synth;
+  getFamilyForSourceUri(uri: string): {
+    item: SampleBrowserItem;
+    variantIndex: number;
+    variantCount: number;
+  } | null {
+    const trimmed = uri.trim();
+    if (!trimmed) return null;
+
+    const builtinItem = this.items.find((it) => it.sourceUri === trimmed && it.builtinBank !== undefined);
+    if (builtinItem) {
+      return { item: builtinItem, variantIndex: builtinItem.builtinBank ?? 0, variantCount: 4 };
     }
-    if (!item.url) return null;
-    const cached = this.decodedCache.get(item.url);
+
+    const hashIdx = trimmed.indexOf('#');
+    if (hashIdx < 0) return null;
+    const base = trimmed.slice(0, hashIdx);
+    const frag = trimmed.slice(hashIdx + 1);
+    const colonIdx = frag.lastIndexOf(':');
+    const sound = colonIdx >= 0 ? frag.slice(0, colonIdx) : frag;
+    const parsedIdx = colonIdx >= 0 ? Number.parseInt(frag.slice(colonIdx + 1), 10) : 0;
+    const familyBaseUri = `${base}#${sound}`;
+
+    const item = this.items.find(
+      (it) => it.familyBaseUri === familyBaseUri || it.id === familyBaseUri || it.sourceUri === trimmed
+    );
+    if (!item) return null;
+    const variantCount = Math.max(1, item.variants?.length ?? item.variantCount ?? 1);
+    const safeIdx = Number.isFinite(parsedIdx)
+      ? Math.max(0, Math.min(variantCount - 1, parsedIdx))
+      : 0;
+    return { item, variantIndex: safeIdx, variantCount };
+  }
+
+  async decodeUrl(url: string, externalCtx?: AudioContext | null): Promise<DecodedSampleData> {
+    const cached = this.decodedCache.get(url);
     if (cached) return cached;
 
-    const res = await fetch(item.url);
+    const res = await fetch(url);
     if (!res.ok) throw new Error(`Failed to download sample (${res.status}).`);
     const arrayBuf = await res.arrayBuffer();
     const ctx = this.getAudioContext(externalCtx);
@@ -297,9 +363,6 @@ export class SamplePackLoader {
 
     const peaks = computeWaveformPeaks(mono, 24);
     const durationMs = Math.round(decoded.duration * 1000);
-    item.peaks = peaks;
-    item.durationMs = durationMs;
-
     const result: DecodedSampleData = {
       samples: mono,
       sampleRate: decoded.sampleRate,
@@ -311,25 +374,72 @@ export class SamplePackLoader {
       const oldestKey = this.decodedCache.keys().next().value;
       if (oldestKey) this.decodedCache.delete(oldestKey);
     }
-    this.decodedCache.set(item.url, result);
+    this.decodedCache.set(url, result);
+    return result;
+  }
+
+  async decodeFamilyVariant(
+    item: SampleBrowserItem,
+    variantIndex: number,
+    externalCtx?: AudioContext | null
+  ): Promise<{ variant: SampleVariantRef; decoded: DecodedSampleData } | null> {
+    const variants = item.variants;
+    if (!variants || variants.length === 0) {
+      const decoded = await this.decodeSample(item, externalCtx);
+      if (!decoded || !item.url) return null;
+      return {
+        variant: { index: 0, sourceUri: item.sourceUri, url: item.url },
+        decoded
+      };
+    }
+    const clampedIdx = Math.max(0, Math.min(variants.length - 1, variantIndex));
+    const variant = variants[clampedIdx]!;
+    const decoded = await this.decodeUrl(variant.url, externalCtx);
+    item.activeVariantIndex = clampedIdx;
+    item.sourceUri = variant.sourceUri;
+    item.url = variant.url;
+    item.peaks = decoded.peaks;
+    item.durationMs = decoded.durationMs;
+    return { variant, decoded };
+  }
+
+  async decodeSample(item: SampleBrowserItem, externalCtx?: AudioContext | null): Promise<DecodedSampleData | null> {
+    if (item.builtinBank !== undefined) {
+      const cachedBuiltin = this.decodedCache.get(item.id);
+      if (cachedBuiltin) return cachedBuiltin;
+      const sr = externalCtx?.sampleRate ?? 48000;
+      const synth = synthesizeBuiltinSample(item.builtinBank, sr);
+      item.peaks = synth.peaks;
+      item.durationMs = synth.durationMs;
+      this.decodedCache.set(item.id, synth);
+      return synth;
+    }
+    if (!item.url) return null;
+    const result = await this.decodeUrl(item.url, externalCtx);
+    item.peaks = result.peaks;
+    item.durationMs = result.durationMs;
     return result;
   }
 
   async resolveSampleUri(uri: string, externalCtx?: AudioContext | null): Promise<{
     item: SampleBrowserItem;
+    variantIndex: number;
+    variantCount: number;
     decoded: DecodedSampleData | null;
   } | null> {
-    const existing = this.items.find((it) => it.sourceUri === uri);
-    if (existing) {
-      const decoded = await this.decodeSample(existing, externalCtx);
-      return { item: existing, decoded };
+    let resolved = this.getFamilyForSourceUri(uri);
+    if (!resolved) {
+      const hashIdx = uri.indexOf('#');
+      const base = hashIdx >= 0 ? uri.slice(0, hashIdx) : uri;
+      await this.loadPack(base);
+      resolved = this.getFamilyForSourceUri(uri);
     }
-    const hashIdx = uri.indexOf('#');
-    const base = hashIdx >= 0 ? uri.slice(0, hashIdx) : uri;
-    await this.loadPack(base);
-    const found = this.items.find((it) => it.sourceUri === uri);
-    if (!found) return null;
-    const decoded = await this.decodeSample(found, externalCtx);
-    return { item: found, decoded };
+    if (!resolved) return null;
+    if (resolved.item.builtinBank !== undefined) {
+      const decoded = await this.decodeSample(resolved.item, externalCtx);
+      return { ...resolved, decoded };
+    }
+    const res = await this.decodeFamilyVariant(resolved.item, resolved.variantIndex, externalCtx);
+    return { ...resolved, decoded: res?.decoded ?? null };
   }
 }

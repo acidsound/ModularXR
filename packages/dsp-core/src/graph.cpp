@@ -317,6 +317,28 @@ bool PatchGraph::load_oneshot_sample(const std::string& node_id, const float* sa
     return true;
 }
 
+bool PatchGraph::load_oneshot_sample_slot(
+    const std::string& node_id,
+    uint32_t slot_idx,
+    uint32_t total_slots,
+    const float* samples,
+    uint32_t length
+) {
+    const int32_t idx = find_node_index(node_id);
+    if (idx < 0) return false;
+    if (nodes_[idx].type_id != "OneshotSampler") return false;
+    oneshot_sampler_load_pcm_slot(nodes_[idx].instance, slot_idx, total_slots, samples, length);
+    return true;
+}
+
+bool PatchGraph::clear_oneshot_sample(const std::string& node_id) {
+    const int32_t idx = find_node_index(node_id);
+    if (idx < 0) return false;
+    if (nodes_[idx].type_id != "OneshotSampler") return false;
+    oneshot_sampler_clear_pcm(nodes_[idx].instance);
+    return true;
+}
+
 bool PatchGraph::set_seq_cell(uint32_t node_idx, uint32_t row, uint32_t step, uint8_t state) {
     if (node_idx >= nodes_.size() || nodes_[node_idx].type_id != "MatrixSeq16x4") return false;
     matrix_seq_set_cell(nodes_[node_idx].instance, row, step, state);

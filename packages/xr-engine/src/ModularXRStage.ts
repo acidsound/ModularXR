@@ -86,6 +86,7 @@ export type CameraPresetId =
 export interface StageCallbacks {
   onReadTelemetry?: () => TelemetryFrame | null;
   onParamChange?: (nodeId: string, paramId: string, normalized: number) => void;
+  onFormatParamValue?: (nodeId: string, paramId: string, normalized: number) => string | null;
   onSeqStepChange?: (nodeId: string, row: number, step: number, state: number) => void;
   onSeqLinkChange?: (fromNode: string, toNode: string, mode: 0 | 1 | 2) => void;
   onModuleSpawned?: (nodeId: string, typeId: string) => void;
@@ -1912,6 +1913,18 @@ export class ModularXRStage {
     }
   }
 
+  syncControlVisual(nodeId: string, paramId: string, normalized: number): void {
+    const ctrl = this.builder.controlsByKey.get(`${nodeId}.${paramId}`);
+    if (!ctrl) return;
+    const clamped = Math.max(0, Math.min(1, normalized));
+    ctrl.value = clamped;
+    ctrl.updateVisual(clamped);
+  }
+
+  updateSamplerBadge(nodeId: string, sampleTag: string): void {
+    this.builder.updateSamplerBadge(nodeId, sampleTag);
+  }
+
   clearTelemetry(): void {
     this.latestRmsL = 0;
     this.latestRmsR = 0;
@@ -2127,6 +2140,8 @@ export class ModularXRStage {
   }
 
   private formatControlReadout(ctrl: InteractiveControl3D, val: number): string {
+    const custom = this.callbacks.onFormatParamValue?.(ctrl.nodeId, ctrl.paramId, val);
+    if (custom) return custom;
     return ctrl.formatValue ? ctrl.formatValue(val) : `${Math.round(val * 100)}%`;
   }
 
@@ -2433,9 +2448,7 @@ export class ModularXRStage {
       if (card) {
         const targetId = this.sampleBrowser3D.currentTargetNodeId;
         if (targetId) {
-          this.sampleBrowser3D.setActiveSourceUri(card.sourceUri);
           this.callbacks.onSelectSample?.(targetId, card);
-          this.sampleBrowser3D.setStatusText(`LOADED: ${card.label}`);
         }
         return true;
       }
@@ -2740,6 +2753,14 @@ export class ModularXRStage {
         pad.setState(nextState, false);
         this.selectModuleById(pad.nodeId);
         this.notifyHistory();
+        this.focusHud.showOnTarget(
+          pad.hitMesh,
+          this.camera,
+          `${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${String(pad.step + 1).padStart(2, '0')}`,
+          STEP_STATES[nextState] ?? 'OFF',
+          pad.rowColor,
+          true
+        );
         this.callbacks.onSeqStepChange?.(pad.nodeId, pad.row, pad.step, nextState);
         this.callbacks.onStatusReadout?.(
           `${pad.nodeId} ${ROW_NAMES[pad.row] ?? 'ROW'} STEP ${pad.step + 1} -> ${STEP_STATES[nextState]}`
@@ -2799,6 +2820,14 @@ export class ModularXRStage {
             }
           }
           const valStr = this.formatControlReadout(ctrl, nextNorm);
+          this.focusHud.showOnTarget(
+            ctrl.hitMesh,
+            this.camera,
+            `${ctrl.nodeId.toUpperCase()} · ${ctrl.label}`,
+            valStr,
+            ctrl.color,
+            true
+          );
           this.callbacks.onStatusReadout?.(`${ctrl.nodeId}.${ctrl.paramId}: ${valStr}`);
           return true;
         }

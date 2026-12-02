@@ -5,7 +5,9 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   MODULE_CATALOG,
+  SCENE_PRESETS,
   STAGE_SKINS,
+  TUTORIAL_CHAPTERS,
   XR_ERGONOMICS_SPEC,
   createDefaultStudioStageScene,
   createEmptyStageScene,
@@ -229,10 +231,54 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
       'broadcast_stage',
       'close'
     ]);
-    sysMenu.openLoadList([{ id: 'preset_groove', label: 'STANDING GROOVE' }]);
+    sysMenu.openLoadList([
+      { id: 'saved_latest', label: 'LATEST JAM', badge: '12/02 07:30' },
+      { id: 'saved_older', label: 'OLDER PATCH', badge: '12/01 22:10' }
+    ]);
     expect(sysMenu.currentView).toBe('load');
-    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.loadSlotId).toBe('preset_groove');
-    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.action).toBe('back');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.loadSlotId).toBe('saved_latest');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.loadSlotId).toBe('saved_older');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[2]!)?.action).toBe('open_tutorials');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[3]!)?.action).toBe('open_live_sets');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[4]!)?.loadSlotId).toBe('preset_empty');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[5]!)?.action).toBe('back');
+
+    // Navigate tutorials folder -> chapter -> back -> back -> live sets -> back -> main
+    sysMenu.openTutorials();
+    expect(sysMenu.currentView).toBe('tutorials');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.tutorialChapterId).toBe(TUTORIAL_CHAPTERS[0]!.id);
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[TUTORIAL_CHAPTERS.length]!)?.action).toBe('back');
+
+    sysMenu.openTutorialChapter('rhythm');
+    expect(sysMenu.currentView).toBe('tutorial_chapter');
+    expect(sysMenu.currentTutorialChapter).toBe('rhythm');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[3]!)?.loadSlotId).toBe('preset_tut_08_64step');
+
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('tutorials');
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('load');
+
+    sysMenu.openLiveSets();
+    expect(sysMenu.currentView).toBe('live_sets');
+    const liveIds = sysMenu.buttonMeshes.map((m) => sysMenu.getHitSpec(m)?.loadSlotId).filter(Boolean);
+    expect(liveIds).toContain('preset_live_17_poly_multi');
+    expect(liveIds).toContain('preset_live_18_pro_rig');
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('load');
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('main');
+
+    // Verify 10 user saves + 4 folder/back rows still fit inside the 16 pre-allocated rows
+    sysMenu.openLoadList(Array.from({ length: 12 }, (_, i) => ({ id: `s_${i}`, label: `SAVE ${i}` })));
+    const visibleLoadRows = sysMenu.buttonMeshes.filter((m) => m.visible);
+    expect(visibleLoadRows.length).toBe(14);
+    expect(sysMenu.getHitSpec(visibleLoadRows[13]!)?.action).toBe('back');
+
+    // Empty saved list shows placeholder row + folders + back
+    sysMenu.openLoadList([]);
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.reserved).toBe(true);
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.action).toBe('open_tutorials');
   });
 
   it('audits all 19 catalog modules for zero control/button/jack overlap and panel bounds', () => {
@@ -305,12 +351,20 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     });
   });
 
-  it('verifies standing-height default stage racks >= 1.00m and zero panel overlap', () => {
+  it('verifies standing-height default stage and all 18 tutorial & live-set presets have >= 1.00m clearance and zero panel overlap', () => {
     const scene = createDefaultStudioStageScene();
     for (const rack of scene.racks ?? []) {
       expect(computeRackBottomEdgeY(rack)).toBeGreaterThanOrEqual(1.0);
     }
     expect(auditRackPanelOverlaps(scene)).toEqual([]);
+
+    for (const preset of SCENE_PRESETS) {
+      const pScene = preset.createScene();
+      expect(auditRackPanelOverlaps(pScene), `Rack overlap in ${preset.id}`).toEqual([]);
+      for (const rack of pScene.racks ?? []) {
+        expect(computeRackBottomEdgeY(rack), `Low rack "${rack.id}" in ${preset.id}`).toBeGreaterThanOrEqual(1.0);
+      }
+    }
   });
 
   it('snaps MatrixSeq16x4 magnetically for serial (16x2) horizontal and parallel vertical chains, and moves rack children', () => {

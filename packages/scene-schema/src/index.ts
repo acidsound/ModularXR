@@ -2,6 +2,7 @@ export * from './palette.js';
 export * from './skins.js';
 export * from './catalog.js';
 export * from './defaultScene.js';
+export * from './presets.js';
 export * from './sharedScene.js';
 export * from './sampleSources.js';
 

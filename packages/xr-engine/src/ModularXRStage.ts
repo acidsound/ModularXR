@@ -6,6 +6,7 @@ import {
   STUDIO_SURFACES,
   createEmptyStageScene,
   getModuleDescriptor,
+  getScenePresetById,
   getStageSkin,
   type MxrCable,
   type MxrModuleNode,
@@ -2450,11 +2451,22 @@ export class ModularXRStage {
       const sHits = this.raycaster.intersectObjects(this.systemMenu3D.buttonMeshes, false);
       const spec = sHits[0] ? this.systemMenu3D.getHitSpec(sHits[0].object) : null;
       if (spec) {
+        if (spec.tutorialChapterId) {
+          this.systemMenu3D.openTutorialChapter(spec.tutorialChapterId);
+          return true;
+        }
         if (spec.loadSlotId) {
-          const loaded = this.callbacks.onRequestLoadScene?.(spec.loadSlotId);
+          const loaded =
+            this.callbacks.onRequestLoadScene?.(spec.loadSlotId) ??
+            getScenePresetById(spec.loadSlotId)?.createScene() ??
+            (spec.loadSlotId === 'preset_empty' ? createEmptyStageScene() : null);
           this.systemMenu3D.close();
           if (loaded) {
             this.history.recordMutation(this.currentScene, `LOAD ${spec.label}`, () => {
+              delete this.currentScene!.racks;
+              delete this.currentScene!.stageSkinId;
+              delete this.currentScene!.customPlugins;
+              delete this.currentScene!.faustSources;
               Object.assign(this.currentScene!, loaded);
             });
             this.focusedRackId = null;
@@ -2462,7 +2474,7 @@ export class ModularXRStage {
             this.loadScene(this.currentScene, false);
             this.callbacks.onSceneRestored?.(this.currentScene);
             this.notifyHistory();
-            this.callbacks.onStatusReadout?.(`LOADED SCENE: ${spec.label}`);
+            this.callbacks.onStatusReadout?.(spec.loadHint ?? `LOADED SCENE: ${spec.label}`);
           }
           return true;
         }
@@ -2474,6 +2486,9 @@ export class ModularXRStage {
             this.setCameraPreset(spec.cameraPresetId as CameraPresetId);
             this.callbacks.onStatusReadout?.(`CAMERA: ${spec.label}`);
           }
+          return true;
+        }
+        if (spec.reserved && !spec.action) {
           return true;
         }
         switch (spec.action) {
@@ -2488,8 +2503,14 @@ export class ModularXRStage {
             this.systemMenu3D.openLoadList(slots);
             break;
           }
+          case 'open_tutorials':
+            this.systemMenu3D.openTutorials();
+            break;
+          case 'open_live_sets':
+            this.systemMenu3D.openLiveSets();
+            break;
           case 'back':
-            this.systemMenu3D.openMain();
+            this.systemMenu3D.goBack();
             break;
           case 'new_empty':
             this.systemMenu3D.close();

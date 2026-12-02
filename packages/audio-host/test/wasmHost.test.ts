@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { MxPluginManifest } from '@modularxr/plugin-sdk';
 import {
   MODULE_CATALOG,
+  SCENE_PRESETS,
   STUDIO_PALETTE_5,
   createDefaultStudioStageScene,
   createDefaultWave1Scene
@@ -197,4 +198,35 @@ describe('dsp-core.wasm + 19-module catalog + dynamic .wasm & FAUST SDK', () => 
     expect(STUDIO_PALETTE_5).toHaveLength(5);
     dsp.destroy();
   });
+
+  it('loads and renders audible, finite stereo audio for all 18 tutorial & live-set presets in dsp-core.wasm', async () => {
+    const coreMod = await WebAssembly.compile(await readFile(CORE_WASM_PATH));
+    const dsp = await instantiateDspWasm(coreMod, 48000);
+    const totalSamples = 48000; // 1.0s per scene
+    const quantum = 128;
+
+    for (const preset of SCENE_PRESETS) {
+      const sc = preset.createScene();
+      expect(dsp.loadMxrJson(JSON.stringify(sc)), `Failed to load ${preset.id} into WASM DSP`).toBe(true);
+      let sumSqL = 0;
+      let sumSqR = 0;
+      for (let off = 0; off < totalSamples; off += quantum) {
+        const { left, right } = dsp.process(quantum);
+        for (let i = 0; i < quantum; i++) {
+          const l = left[i]!;
+          const r = right[i]!;
+          expect(Number.isFinite(l), `Non-finite L sample in ${preset.id}`).toBe(true);
+          expect(Number.isFinite(r), `Non-finite R sample in ${preset.id}`).toBe(true);
+          sumSqL += l * l;
+          sumSqR += r * r;
+        }
+      }
+      const rmsL = Math.sqrt(sumSqL / totalSamples);
+      const rmsR = Math.sqrt(sumSqR / totalSamples);
+      expect(rmsL, `Silent L channel in ${preset.id} (rmsL=${rmsL})`).toBeGreaterThan(0.01);
+      expect(rmsR, `Silent R channel in ${preset.id} (rmsR=${rmsR})`).toBeGreaterThan(0.01);
+    }
+
+    dsp.destroy();
+  }, 20_000);
 });

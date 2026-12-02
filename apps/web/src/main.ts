@@ -11,6 +11,7 @@ import {
   createDefaultStudioStageScene,
   createDefaultWave1Scene,
   createEmptyStageScene,
+  getScenePresetById,
   parseSharedScene,
   validateMxrScene,
   type MxrModuleNode,
@@ -91,10 +92,13 @@ const faustCompiler = new FaustModuleCompiler({
 });
 
 const SAVED_SCENES_KEY = 'modularxr.savedScenes.v1';
+const MAX_SAVED_SCENES = 10;
 
 interface StoredSceneEntry {
   id: string;
   label: string;
+  badge?: string;
+  savedAt?: number;
   scene: MxrScene;
 }
 
@@ -103,7 +107,13 @@ function readSavedScenes(): StoredSceneEntry[] {
     const raw = localStorage.getItem(SAVED_SCENES_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as StoredSceneEntry[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((entry, idx) => ({
+        ...entry,
+        savedAt: typeof entry.savedAt === 'number' ? entry.savedAt : parsed.length - idx
+      }))
+      .sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
   } catch {
     return [];
   }
@@ -111,12 +121,20 @@ function readSavedScenes(): StoredSceneEntry[] {
 
 function writeSavedScene(sc: MxrScene): string {
   const list = readSavedScenes();
-  const stamp = new Date().toTimeString().slice(0, 5);
-  const id = `saved_${Date.now().toString(36)}`;
-  const label = `${(sc.title || 'PATCH').slice(0, 14).toUpperCase()} (${stamp})`;
-  const next = [{ id, label, scene: JSON.parse(JSON.stringify(sc)) as MxrScene }, ...list].slice(0, 4);
+  const now = new Date();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hhmm = now.toTimeString().slice(0, 5);
+  const savedAt = now.getTime();
+  const id = `saved_${savedAt.toString(36)}`;
+  const label = (sc.title || 'USER PATCH').slice(0, 20).toUpperCase();
+  const badge = `${mm}/${dd} ${hhmm}`;
+  const next = [
+    { id, label, badge, savedAt, scene: JSON.parse(JSON.stringify(sc)) as MxrScene },
+    ...list
+  ].slice(0, MAX_SAVED_SCENES);
   localStorage.setItem(SAVED_SCENES_KEY, JSON.stringify(next));
-  return `SAVED "${label}"`;
+  return `SAVED "${label}" (${badge})`;
 }
 
 const telemetryFrame = createEmptyTelemetryFrame();
@@ -219,17 +237,20 @@ const stage = new ModularXRStage(canvas, {
   },
   onSceneMutated: publishRoomEdit,
   onRequestSaveScene: (sc) => writeSavedScene(sc),
-  onRequestListScenes: (): SavedSceneSlotSummary[] => [
-    ...readSavedScenes().map((s) => ({ id: s.id, label: s.label })),
-    { id: 'preset_groove', label: 'PRESET: STANDING GROOVE' },
-    { id: 'preset_wave1', label: 'PRESET: WAVE 1 MONO' },
-    { id: 'preset_empty', label: 'PRESET: EMPTY STAGE' }
-  ],
+  onRequestListScenes: (): SavedSceneSlotSummary[] =>
+    readSavedScenes().map((s) => ({
+      id: s.id,
+      label: s.label,
+      ...(s.badge ? { badge: s.badge } : {})
+    })),
   onRequestLoadScene: (slotId): MxrScene | null => {
+    const preset = getScenePresetById(slotId);
+    if (preset) return preset.createScene();
     if (slotId === 'preset_groove') return createDefaultStudioStageScene();
     if (slotId === 'preset_wave1') return createDefaultWave1Scene();
     if (slotId === 'preset_empty') return createEmptyStageScene();
-    return readSavedScenes().find((s) => s.id === slotId)?.scene ?? null;
+    const saved = readSavedScenes().find((s) => s.id === slotId)?.scene;
+    return saved ? (JSON.parse(JSON.stringify(saved)) as MxrScene) : null;
   },
   onRequestToggleAudio: async () => {
     if (host.running) {

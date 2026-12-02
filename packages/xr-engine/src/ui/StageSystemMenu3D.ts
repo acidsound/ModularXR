@@ -1,11 +1,20 @@
 import * as THREE from 'three';
 import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
-import { getStageSkin, type StageSkinId } from '@modularxr/scene-schema';
+import {
+  TUTORIAL_CHAPTERS,
+  getLiveSetPresets,
+  getStageSkin,
+  getTutorialPresetsByChapter,
+  type StageSkinId,
+  type TutorialChapterId
+} from '@modularxr/scene-schema';
 import type { CableVisibilityMode } from '../cables/CableSystem3D.js';
 
 export type StageSystemAction =
   | 'save_scene'
   | 'open_load'
+  | 'open_tutorials'
+  | 'open_live_sets'
   | 'new_empty'
   | 'toggle_groove'
   | 'panic'
@@ -26,9 +35,19 @@ export type StageSystemAction =
   | 'close'
   | 'back';
 
+export type StageSystemMenuView =
+  | 'main'
+  | 'load'
+  | 'tutorials'
+  | 'tutorial_chapter'
+  | 'live_sets'
+  | 'camera'
+  | 'settings';
+
 export interface SavedSceneSlotSummary {
   id: string;
   label: string;
+  badge?: string;
 }
 
 export interface StageCameraPresetItem {
@@ -48,6 +67,8 @@ interface MenuItemSpec {
   id: string;
   action?: StageSystemAction;
   loadSlotId?: string;
+  loadHint?: string;
+  tutorialChapterId?: TutorialChapterId;
   cameraPresetId?: string;
   label: string;
   badge?: string;
@@ -164,7 +185,8 @@ function makeRowTexture(spec: MenuItemSpec, hovered: boolean): THREE.CanvasTextu
 export class StageSystemMenu3D {
   readonly group = new THREE.Group();
   readonly buttonMeshes: THREE.Mesh[] = [];
-  private view: 'main' | 'load' | 'camera' | 'settings' = 'main';
+  private view: StageSystemMenuView = 'main';
+  private activeTutorialChapter: TutorialChapterId = 'basics';
   private loadSlots: SavedSceneSlotSummary[] = [];
   private hoveredIdx = -1;
   private activeSpecs: MenuItemSpec[] = [];
@@ -251,8 +273,12 @@ export class StageSystemMenu3D {
     return this.audioPlaying;
   }
 
-  get currentView(): 'main' | 'load' | 'camera' | 'settings' {
+  get currentView(): StageSystemMenuView {
     return this.view;
+  }
+
+  get currentTutorialChapter(): TutorialChapterId {
+    return this.activeTutorialChapter;
   }
 
   openSettings(): void {
@@ -271,10 +297,47 @@ export class StageSystemMenu3D {
 
   openLoadList(slots: SavedSceneSlotSummary[]): void {
     this.view = 'load';
-    this.loadSlots = slots.slice(0, 6);
+    this.loadSlots = slots.slice(0, 10);
     this.hoveredIdx = -1;
     this.group.visible = true;
     this.rebuildRows();
+  }
+
+  openTutorials(): void {
+    this.view = 'tutorials';
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  openTutorialChapter(chapterId: TutorialChapterId): void {
+    this.activeTutorialChapter = chapterId;
+    this.view = 'tutorial_chapter';
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  openLiveSets(): void {
+    this.view = 'live_sets';
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  goBack(): void {
+    if (this.view === 'tutorial_chapter') {
+      this.openTutorials();
+      return;
+    }
+    if (this.view === 'tutorials' || this.view === 'live_sets') {
+      this.view = 'load';
+      this.hoveredIdx = -1;
+      this.group.visible = true;
+      this.rebuildRows();
+      return;
+    }
+    this.openMain();
   }
 
   openCameraList(): void {
@@ -399,15 +462,65 @@ export class StageSystemMenu3D {
         })),
         { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
       ];
-    } else {
+    } else if (this.view === 'tutorials') {
       this.activeSpecs = [
-        ...this.loadSlots.map((s) => ({
-          id: `slot_${s.id}`,
-          loadSlotId: s.id,
-          label: s.label,
-          badge: 'LOAD',
-          accent: '#38E8DF'
+        ...TUTORIAL_CHAPTERS.map((ch) => ({
+          id: `chapter_${ch.id}`,
+          tutorialChapterId: ch.id,
+          label: `${ch.title} ▸`,
+          badge: ch.badge,
+          accent: ch.accent
         })),
+        { id: 'back', action: 'back', label: '◀ BACK TO LOAD', accent: '#64748B' }
+      ];
+    } else if (this.view === 'tutorial_chapter') {
+      this.activeSpecs = [
+        ...getTutorialPresetsByChapter(this.activeTutorialChapter).map((p) => ({
+          id: `preset_${p.id}`,
+          loadSlotId: p.id,
+          loadHint: p.hint,
+          label: p.label,
+          badge: p.badge,
+          accent: p.accent
+        })),
+        { id: 'back', action: 'back', label: '◀ BACK TO CHAPTERS', accent: '#64748B' }
+      ];
+    } else if (this.view === 'live_sets') {
+      this.activeSpecs = [
+        ...getLiveSetPresets().map((p) => ({
+          id: `preset_${p.id}`,
+          loadSlotId: p.id,
+          loadHint: p.hint,
+          label: p.label,
+          badge: p.badge,
+          accent: p.accent
+        })),
+        { id: 'back', action: 'back', label: '◀ BACK TO LOAD', accent: '#64748B' }
+      ];
+    } else {
+      const savedRows: MenuItemSpec[] =
+        this.loadSlots.length > 0
+          ? this.loadSlots.map((s) => ({
+              id: `slot_${s.id}`,
+              loadSlotId: s.id,
+              label: s.label,
+              badge: s.badge ?? 'SAVED',
+              accent: '#2ED573'
+            }))
+          : [
+              {
+                id: 'no_saved_scenes',
+                label: 'NO USER SAVES YET',
+                badge: 'USE SAVE SCENE',
+                accent: '#64748B',
+                reserved: true
+              }
+            ];
+      this.activeSpecs = [
+        ...savedRows,
+        { id: 'folder_tutorials', action: 'open_tutorials', label: 'TUTORIALS & LESSONS ▸', badge: '13 LESSONS', accent: '#38E8DF' },
+        { id: 'folder_live_sets', action: 'open_live_sets', label: 'FULL LIVE SETS ▸', badge: '5 SETS', accent: '#FFA502' },
+        { id: 'preset_empty', loadSlotId: 'preset_empty', label: 'EMPTY STAGE', badge: 'BLANK', accent: '#E2E8F0' },
         { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
       ];
     }
@@ -415,23 +528,35 @@ export class StageSystemMenu3D {
     if (this.headerCanvas && this.headerTex) {
       const ctx = this.headerCanvas.getContext('2d')!;
       ctx.clearRect(0, 0, 480, 64);
-      ctx.fillStyle = '#38E8DF';
-      ctx.font = textFont(800, 18);
-      drawText(ctx, 'STAGE SYSTEM MENU', 10, 22);
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = textFont(800, 22);
-      drawText(
-        ctx,
+      const chapterInfo = TUTORIAL_CHAPTERS.find((c) => c.id === this.activeTutorialChapter);
+      const headerTop =
+        this.view === 'load'
+          ? 'LOAD SCENE'
+          : this.view === 'tutorials' || this.view === 'tutorial_chapter'
+            ? 'TUTORIALS & LESSONS'
+            : this.view === 'live_sets'
+              ? 'FULL LIVE SETS'
+              : 'STAGE SYSTEM MENU';
+      const headerSub =
         this.view === 'main'
           ? 'SCENE · XR · TOOLS'
           : this.view === 'settings'
             ? 'HANDEDNESS · PAINT · LOCK'
             : this.view === 'camera'
               ? 'CAMERA PRESETS'
-              : 'SELECT SCENE TO LOAD',
-        10,
-        48
-      );
+              : this.view === 'load'
+                ? 'RECENT SAVES · PRESET FOLDERS'
+                : this.view === 'tutorials'
+                  ? 'SELECT CHAPTER (01–13)'
+                  : this.view === 'tutorial_chapter'
+                    ? (chapterInfo?.title ?? 'SELECT LESSON')
+                    : 'COMPLETE PERFORMANCE RIGS (14–18)';
+      ctx.fillStyle = '#38E8DF';
+      ctx.font = textFont(800, 18);
+      drawText(ctx, headerTop, 10, 22);
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = textFont(800, 22);
+      drawText(ctx, headerSub, 10, 48);
       this.headerTex.needsUpdate = true;
     }
 

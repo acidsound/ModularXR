@@ -16,9 +16,10 @@ import {
   validateMxrScene,
   type MxrModuleNode
 } from '@modularxr/scene-schema';
-import { KIT_FILES } from '../src/assets/KitAssetLoader.js';
-import { buildSweptTubeGeometry, evalCableCurveC2, updateSweptTubeGeometryInPlace } from '../src/cables/CableSystem3D.js';
-import { CONTAINED_CABLE_FS } from '../src/shaders/materials.js';
+import { KIT_FILES, KitAssetLoader, createSharedKitMaterials } from '../src/assets/KitAssetLoader.js';
+import { CableSystem3D, buildSweptTubeGeometry, evalCableCurveC2, updateSweptTubeGeometryInPlace } from '../src/cables/CableSystem3D.js';
+import { ModuleBuilder3D } from '../src/rack/ModuleBuilder3D.js';
+import { CONTAINED_CABLE_FS, HIT_PROXY_LAYER } from '../src/shaders/materials.js';
 import { UndoRedoManager } from '../src/history/UndoRedoManager.js';
 import { ZeroGLocomotion } from '../src/locomotion/ZeroGLocomotion.js';
 import {
@@ -553,5 +554,97 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     const freshGeom = buildSweptTubeGeometry(p0, n0, p1Moved, n1, 0.05, 0.0072, 24, 10);
     const freshPosArray = (freshGeom.getAttribute('position') as THREE.BufferAttribute).array;
     expect(Array.from(afterPosArray.slice(0, 18))).toEqual(Array.from(freshPosArray.slice(0, 18)));
+  });
+
+  it('batches stage hardware via InstancedMesh and layer-2 hit proxies within 120fps XR draw-call budgets', async () => {
+    const kit = new KitAssetLoader();
+    const internal = kit as unknown as {
+      cache: Map<string, Map<string, THREE.BufferGeometry>>;
+      sharedGeometries: WeakSet<THREE.BufferGeometry>;
+    };
+    for (const fname of KIT_FILES) {
+      const buf = await readFile(join(KIT_DIR, fname));
+      const jsonLen = buf.readUInt32LE(12);
+      const gltf = JSON.parse(buf.subarray(20, 20 + jsonLen).toString('utf8')) as {
+        meshes: Array<{ name: string }>;
+      };
+      const parts = new Map<string, THREE.BufferGeometry>();
+      for (const m of gltf.meshes) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
+        parts.set(m.name, g);
+        internal.sharedGeometries.add(g);
+      }
+      internal.cache.set(fname, parts);
+    }
+
+    const mats = createSharedKitMaterials();
+    const builder = new ModuleBuilder3D(kit, mats);
+    const cables = new CableSystem3D(kit, mats.stainlessMachined);
+
+    const countRendered = (root: THREE.Object3D): { rendered: number; layer2: number } => {
+      let rendered = 0;
+      let layer2 = 0;
+      root.traverse((o) => {
+        if (!(o instanceof THREE.Mesh)) return;
+        if (!o.layers.isEnabled(0)) {
+          if (o.layers.isEnabled(HIT_PROXY_LAYER)) layer2++;
+          return;
+        }
+        if (!o.visible) return;
+        if (o instanceof THREE.InstancedMesh && o.count === 0) return;
+        rendered++;
+      });
+      return { rendered, layer2 };
+    };
+
+    // 1. Default Studio Stage (16 modules): down from 1,499 -> < 200 draw calls/eye
+    const defaultScene = createDefaultStudioStageScene();
+    builder.rebuildScene(defaultScene, new Map());
+    cables.syncCables(defaultScene.cables, builder.jackMap, true);
+    const defStage = countRendered(builder.stageRoot);
+    const defCables = countRendered(cables.group);
+    expect(defStage.rendered).toBeLessThan(120);
+    expect(defStage.rendered + defCables.rendered).toBeLessThan(200);
+    expect(defStage.layer2).toBeGreaterThan(100);
+    expect(defCables.layer2).toBe(defaultScene.cables.length * 2);
+
+    // 2. Lesson 08 64-Step Chain (4x MatrixSeq16x4 = 256 step pads): down from 1,920 -> < 190 draw calls/eye
+    const chainScene = SCENE_PRESETS.find((p) => p.id === 'preset_tut_08_64step')!.createScene();
+    builder.rebuildScene(chainScene, new Map());
+    cables.syncCables(chainScene.cables, builder.jackMap, true);
+    const chainTotal = countRendered(builder.stageRoot).rendered + countRendered(cables.group).rendered;
+    expect(builder.stepPadHitMeshes).toHaveLength(4);
+    expect(chainTotal).toBeLessThan(190);
+
+    // 3. 18 Pro Live Rig (29 modules, 43 cables): down from 2,705 -> < 310 draw calls/eye
+    const proScene = SCENE_PRESETS.find((p) => p.id === 'preset_live_18_pro_rig')!.createScene();
+    builder.rebuildScene(proScene, new Map());
+    cables.syncCables(proScene.cables, builder.jackMap, true);
+    const proStage = countRendered(builder.stageRoot);
+    const proTotal = proStage.rendered + countRendered(cables.group).rendered;
+    expect(proStage.rendered).toBeLessThan(175);
+    expect(proTotal).toBeLessThan(310);
+
+    // 4. Verify all 3 skins, candidate highlight on/off, control mutations, and moved-rack matrix sync
+    for (const skin of STAGE_SKINS) {
+      builder.setSkinId(skin.id);
+      builder.rebuildScene(defaultScene, new Map());
+      cables.syncCables(defaultScene.cables, builder.jackMap, true);
+      cables.setSkin(skin, builder.jackMap);
+      builder.controls[0]?.updateVisual(0.42);
+      builder.controls[0]?.setColor('#38E8DF');
+      builder.beginJackHighlightBatch();
+      builder.jacksList[0]?.setCandidateHighlight('snapped');
+      builder.endJackHighlightBatch();
+      expect(builder.stageRoot.getObjectByName('inst_jack_hl_bore')?.visible).toBe(true);
+      builder.beginJackHighlightBatch();
+      builder.jacksList[0]?.setCandidateHighlight('off');
+      builder.endJackHighlightBatch();
+      expect(builder.stageRoot.getObjectByName('inst_jack_hl_bore')?.visible).toBe(false);
+      builder.syncInstanceMatrices();
+    }
+
+    builder.dispose();
   });
 });

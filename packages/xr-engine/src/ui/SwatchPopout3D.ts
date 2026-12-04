@@ -21,6 +21,7 @@ export class SwatchPopout3D {
   private readonly labelCanvas: HTMLCanvasElement | null;
   private readonly labelTex: THREE.CanvasTexture | null;
   private activeHex: string = STUDIO_PALETTE_5[0].hex;
+  private initialized = false;
   private hideAtSec = -1;
   private pinned = false;
 
@@ -84,6 +85,8 @@ export class SwatchPopout3D {
   }
 
   private applyActiveSwatch(hex: string): void {
+    if (this.initialized && this.activeHex.toLowerCase() === hex.toLowerCase()) return;
+    this.initialized = true;
     this.activeHex = hex;
     let label = hex;
     for (const entry of this.entries) {
@@ -114,6 +117,9 @@ export class SwatchPopout3D {
   }
 
   setPinned(pinned: boolean, hex?: string): void {
+    if (this.pinned === pinned && (!hex || this.activeHex.toLowerCase() === hex.toLowerCase())) {
+      return;
+    }
     this.pinned = pinned;
     if (hex) this.applyActiveSwatch(hex);
     if (pinned) this.group.visible = true;

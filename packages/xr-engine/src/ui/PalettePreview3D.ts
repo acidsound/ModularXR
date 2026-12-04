@@ -31,7 +31,7 @@ export class PalettePreview3D {
   private lastFrame = -Infinity;
 
   constructor(private readonly palette: LeftHandPalette3D, kit: KitAssetLoader, materials: SharedKitMaterials) {
-    this.builder = new ModuleBuilder3D(kit, materials);
+    this.builder = new ModuleBuilder3D(kit, materials, { stageInstancing: false });
     this.camera.position.z = 8;
     this.scene.add(this.builder.stageRoot, new THREE.HemisphereLight(0xeaf4ff, 0x4a526a, 1.7));
     const key = new THREE.DirectionalLight(0xffffff, 2.1);
@@ -123,6 +123,9 @@ export class PalettePreview3D {
     if (!this.palette.isOpen) return;
     const changed = this.page !== this.palette.currentPage || this.skin !== skin;
     if (changed) this.rebuild(skin);
+    // In WebXR, avoid mid-frame offscreen render-target switches (which stall tiled mobile GPUs at 120Hz):
+    // bake the crisp 3D preview atlas once whenever the page or skin changes.
+    if (renderer.xr.isPresenting && !changed) return;
     if (!changed && time - this.lastFrame < PREVIEW_INTERVAL_SEC) return;
     this.lastFrame = time;
     this.scene.environment = environment;

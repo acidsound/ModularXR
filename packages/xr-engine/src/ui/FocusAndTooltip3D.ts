@@ -1,24 +1,35 @@
 import * as THREE from 'three';
 import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 
-function buildCornerBracketGeometry(halfW: number, halfH: number, leg: number): THREE.BufferGeometry {
+function writeCornerBracketPositions(arr: Float32Array, halfW: number, halfH: number, leg: number): void {
   const l = Math.min(leg, halfW * 0.7, halfH * 0.7);
-  const pts: number[] = [
-    // Top-left
-    -halfW, halfH - l, 0, -halfW, halfH, 0,
-    -halfW, halfH, 0, -halfW + l, halfH, 0,
-    // Top-right
-    halfW - l, halfH, 0, halfW, halfH, 0,
-    halfW, halfH, 0, halfW, halfH - l, 0,
-    // Bottom-right
-    halfW, -halfH + l, 0, halfW, -halfH, 0,
-    halfW, -halfH, 0, halfW - l, -halfH, 0,
-    // Bottom-left
-    -halfW + l, -halfH, 0, -halfW, -halfH, 0,
-    -halfW, -halfH, 0, -halfW, -halfH + l, 0
-  ];
+  // Top-left
+  arr[0] = -halfW; arr[1] = halfH - l; arr[2] = 0;
+  arr[3] = -halfW; arr[4] = halfH; arr[5] = 0;
+  arr[6] = -halfW; arr[7] = halfH; arr[8] = 0;
+  arr[9] = -halfW + l; arr[10] = halfH; arr[11] = 0;
+  // Top-right
+  arr[12] = halfW - l; arr[13] = halfH; arr[14] = 0;
+  arr[15] = halfW; arr[16] = halfH; arr[17] = 0;
+  arr[18] = halfW; arr[19] = halfH; arr[20] = 0;
+  arr[21] = halfW; arr[22] = halfH - l; arr[23] = 0;
+  // Bottom-right
+  arr[24] = halfW; arr[25] = -halfH + l; arr[26] = 0;
+  arr[27] = halfW; arr[28] = -halfH; arr[29] = 0;
+  arr[30] = halfW; arr[31] = -halfH; arr[32] = 0;
+  arr[33] = halfW - l; arr[34] = -halfH; arr[35] = 0;
+  // Bottom-left
+  arr[36] = -halfW + l; arr[37] = -halfH; arr[38] = 0;
+  arr[39] = -halfW; arr[40] = -halfH; arr[41] = 0;
+  arr[42] = -halfW; arr[43] = -halfH; arr[44] = 0;
+  arr[45] = -halfW; arr[46] = -halfH + l; arr[47] = 0;
+}
+
+function buildCornerBracketGeometry(halfW: number, halfH: number, leg: number): THREE.BufferGeometry {
+  const pts = new Float32Array(48);
+  writeCornerBracketPositions(pts, halfW, halfH, leg);
   const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  geom.setAttribute('position', new THREE.BufferAttribute(pts, 3));
   return geom;
 }
 
@@ -92,25 +103,37 @@ export class FocusAndValueHUD3D {
     target.updateWorldMatrix(true, false);
     if (target !== this.lastTarget) {
       this.lastTarget = target;
-      this.tmpBox.setFromObject(target);
-      if (this.tmpBox.isEmpty()) {
-        this.cachedHalfW = 0.021;
-        this.cachedHalfH = 0.021;
+      const explicitHalf = target.userData?.hudHalfSize as [number, number] | undefined;
+      if (explicitHalf) {
+        this.cachedHalfW = explicitHalf[0];
+        this.cachedHalfH = explicitHalf[1];
       } else {
-        this.tmpBox.getSize(this.tmpSize);
-        this.cachedHalfW = Math.max(0.013, Math.min(0.24, this.tmpSize.x * 0.58));
-        this.cachedHalfH = Math.max(0.013, Math.min(0.16, this.tmpSize.y * 0.58));
+        this.tmpBox.setFromObject(target);
+        if (this.tmpBox.isEmpty()) {
+          this.cachedHalfW = 0.021;
+          this.cachedHalfH = 0.021;
+        } else {
+          this.tmpBox.getSize(this.tmpSize);
+          this.cachedHalfW = Math.max(0.013, Math.min(0.24, this.tmpSize.x * 0.58));
+          this.cachedHalfH = Math.max(0.013, Math.min(0.16, this.tmpSize.y * 0.58));
+        }
       }
     }
     target.getWorldPosition(this.tmpCenter);
     target.getWorldQuaternion(this.tmpQuat);
     const halfW = this.cachedHalfW;
     const halfH = this.cachedHalfH;
-    const keyRadius = Math.round((halfW + halfH) * 1000);
+    const keyRadius = Math.round(halfW * 1000) * 1000 + Math.round(halfH * 1000);
     if (keyRadius !== this.lastRadius) {
       this.lastRadius = keyRadius;
-      this.bracket.geometry.dispose();
-      this.bracket.geometry = buildCornerBracketGeometry(halfW, halfH, Math.max(0.005, Math.min(halfW, halfH) * 0.45));
+      const posAttr = this.bracket.geometry.getAttribute('position') as THREE.BufferAttribute;
+      writeCornerBracketPositions(
+        posAttr.array as Float32Array,
+        halfW,
+        halfH,
+        Math.max(0.005, Math.min(halfW, halfH) * 0.45)
+      );
+      posAttr.needsUpdate = true;
     }
 
     this.bracketMat.color.set(isActiveDrag ? '#FFA502' : accentHex);

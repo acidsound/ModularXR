@@ -5,11 +5,22 @@ export const PREVIEW_SOLID_VS = /* glsl */ `
   varying vec3 vNormalW;
   varying vec3 vLocalPos;
   varying vec2 vUv;
+  #ifdef USE_INSTANCING_COLOR
+    varying vec3 vInstColor;
+  #endif
 
   void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
+    #ifdef USE_INSTANCING
+      mat4 instModel = modelMatrix * instanceMatrix;
+    #else
+      mat4 instModel = modelMatrix;
+    #endif
+    #ifdef USE_INSTANCING_COLOR
+      vInstColor = instanceColor;
+    #endif
+    vec4 wp = instModel * vec4(position, 1.0);
     vWorldPos = wp.xyz;
-    vNormalW = normalize(mat3(modelMatrix) * normal);
+    vNormalW = normalize(mat3(instModel) * normal);
     vLocalPos = position;
     vUv = uv;
     gl_Position = projectionMatrix * viewMatrix * wp;
@@ -22,13 +33,15 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
   uniform float uRoughness;
   uniform float uBrushed;
   uniform float uKnurl;
-  uniform float uContactAO;
   uniform vec3 uEmissive;
   uniform float uNeonGlow;
   varying vec3 vWorldPos;
   varying vec3 vNormalW;
   varying vec3 vLocalPos;
   varying vec2 vUv;
+  #ifdef USE_INSTANCING_COLOR
+    varying vec3 vInstColor;
+  #endif
 
   vec3 sampleStudioIBL(vec3 R, float rough) {
     float horizon = smoothstep(-0.25, 0.25, R.y);
@@ -36,8 +49,9 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
 
     float topSoftbox = smoothstep(0.45 - rough * 0.25, 0.88, R.y)
                      * (1.0 - smoothstep(0.12, 0.65, abs(R.x)));
-    float leftStrip  = smoothstep(0.42, 0.82, -R.x) * smoothstep(-0.25, 0.55, R.y) * (1.0 - smoothstep(0.35, 0.85, R.y));
-    float rightStrip = smoothstep(0.42, 0.82,  R.x) * smoothstep(-0.25, 0.55, R.y) * (1.0 - smoothstep(0.35, 0.85, R.y));
+    float stripY = smoothstep(-0.25, 0.55, R.y) * (1.0 - smoothstep(0.35, 0.85, R.y));
+    float leftStrip  = smoothstep(0.42, 0.82, -R.x) * stripY;
+    float rightStrip = smoothstep(0.42, 0.82,  R.x) * stripY;
 
     vec3 env = sky;
     env += vec3(1.15, 1.22, 1.32) * topSoftbox * mix(1.35, 0.35, rough);
@@ -46,29 +60,29 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
     return env;
   }
 
-  vec3 calcNeonPoint(vec3 Lpos, vec3 Lcol, vec3 N, vec3 V, vec3 albedo, float rough, float metal) {
+  vec3 calcNeonPoint(vec3 Lpos, vec3 Lcol, vec3 N, vec3 V, vec3 diffCol, vec3 specTint, float specExp, float specGain) {
     vec3 d = Lpos - vWorldPos;
-    float dist = length(d);
-    vec3 L = d / max(dist, 0.001);
-    float atten = 1.0 / (1.0 + 1.3 * dist + 1.6 * dist * dist);
+    float distSq = dot(d, d);
+    float dist = sqrt(max(distSq, 1e-6));
+    vec3 L = d / dist;
+    float atten = 1.0 / (1.0 + 1.3 * dist + 1.6 * distSq);
     vec3 H = normalize(L + V);
     float ndl = max(dot(N, L), 0.0);
     float ndh = max(dot(N, H), 0.0);
-    float spec = pow(ndh, mix(140.0, 14.0, rough)) * mix(0.25, 1.45, metal);
-    return (albedo * (1.0 - metal * 0.82) * ndl + mix(vec3(1.0), albedo, metal) * spec) * Lcol * atten;
+    float spec = pow(ndh, specExp) * specGain;
+    return (diffCol * ndl + specTint * spec) * Lcol * atten;
   }
 
   void main() {
-    if (uContactAO > 0.5) {
-      float rad = length(vUv - vec2(0.5)) * 2.0;
-      float ao = (1.0 - smoothstep(0.44, 0.96, rad)) * 0.68;
-      gl_FragColor = vec4(vec3(0.01, 0.012, 0.016), ao);
-      return;
-    }
-
     vec3 N = normalize(vNormalW);
     vec3 V = normalize(cameraPosition - vWorldPos);
-    vec3 albedo = uBaseColor;
+    #ifdef USE_INSTANCING_COLOR
+      vec3 albedo = uBaseColor * vInstColor;
+      vec3 emissive = uEmissive * vInstColor;
+    #else
+      vec3 albedo = uBaseColor;
+      vec3 emissive = uEmissive;
+    #endif
     float rough = uRoughness;
 
     if (uBrushed > 0.5) {
@@ -86,23 +100,57 @@ export const PREVIEW_SOLID_FS = /* glsl */ `
     }
 
     vec3 F0 = mix(vec3(0.04), albedo, uMetalness);
-    float ndv = max(dot(N, V), 0.0);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
+    float omv = 1.0 - max(dot(N, V), 0.0);
+    float omv2 = omv * omv;
+    vec3 F = F0 + (1.0 - F0) * (omv2 * omv2 * omv);
 
     vec3 R = reflect(-V, N);
     vec3 ibl = sampleStudioIBL(R, rough);
 
+    vec3 diffCol = albedo * (1.0 - uMetalness * 0.82);
+    vec3 specTint = mix(vec3(1.0), albedo, uMetalness);
+    float specExp = mix(140.0, 14.0, rough);
+    float specGain = mix(0.25, 1.45, uMetalness);
+
     vec3 col = albedo * (1.0 - uMetalness) * 0.22 + ibl * F * mix(1.0, 0.45, rough);
-    col += calcNeonPoint(vec3(-0.38, 1.65, -0.05), vec3(0.0, 0.94, 1.0) * (1.1 + uNeonGlow * 1.8), N, V, albedo, rough, uMetalness);
-    col += calcNeonPoint(vec3( 0.48, 1.58, -0.10), vec3(1.0, 0.12, 0.54) * (1.0 + uNeonGlow * 1.7), N, V, albedo, rough, uMetalness);
-    col += calcNeonPoint(vec3(-0.15, 1.32,  0.22), vec3(0.0, 1.0, 0.52) * (0.7 + uNeonGlow * 1.2), N, V, albedo, rough, uMetalness);
-    col += uEmissive * (0.42 + 1.35 * uNeonGlow);
+    col += calcNeonPoint(vec3(-0.38, 1.65, -0.05), vec3(0.0, 0.94, 1.0) * (1.1 + uNeonGlow * 1.8), N, V, diffCol, specTint, specExp, specGain);
+    col += calcNeonPoint(vec3( 0.48, 1.58, -0.10), vec3(1.0, 0.12, 0.54) * (1.0 + uNeonGlow * 1.7), N, V, diffCol, specTint, specExp, specGain);
+    col += calcNeonPoint(vec3(-0.15, 1.32,  0.22), vec3(0.0, 1.0, 0.52) * (0.7 + uNeonGlow * 1.2), N, V, diffCol, specTint, specExp, specGain);
+    col += emissive * (0.42 + 1.35 * uNeonGlow);
 
     col = col / (col + vec3(0.75));
-    col = pow(col, vec3(1.0 / 2.1));
+    col = sqrt(max(col, vec3(0.0)));
     gl_FragColor = vec4(col, 1.0);
   }
 `;
+
+export function createContactAoMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        #ifdef USE_INSTANCING
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        #else
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+        #endif
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        float rad = length(vUv - vec2(0.5)) * 2.0;
+        float ao = (1.0 - smoothstep(0.44, 0.96, rad)) * 0.68;
+        gl_FragColor = vec4(vec3(0.01, 0.012, 0.016), ao);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false
+  });
+}
 
 export function createPreviewSolidMaterial(opts: {
   baseColor: [number, number, number] | string;
@@ -114,6 +162,9 @@ export function createPreviewSolidMaterial(opts: {
   emissive?: [number, number, number] | string;
   neonGlow?: number;
 }): THREE.ShaderMaterial {
+  if (opts.contactAO) {
+    return createContactAoMaterial();
+  }
   const baseCol = Array.isArray(opts.baseColor)
     ? new THREE.Vector3(opts.baseColor[0], opts.baseColor[1], opts.baseColor[2])
     : (() => {
@@ -137,12 +188,9 @@ export function createPreviewSolidMaterial(opts: {
       uRoughness: { value: opts.roughness },
       uBrushed: { value: opts.brushed ? 1.0 : 0.0 },
       uKnurl: { value: opts.knurl ? 1.0 : 0.0 },
-      uContactAO: { value: opts.contactAO ? 1.0 : 0.0 },
       uEmissive: { value: emCol },
       uNeonGlow: { value: opts.neonGlow ?? 0.88 }
     },
-    transparent: Boolean(opts.contactAO),
-    depthWrite: !opts.contactAO,
     toneMapped: false
   });
 }
@@ -454,5 +502,206 @@ export function createNeonFloorGridMaterial(
     },
     transparent: true,
     depthWrite: false
+  });
+}
+
+/** Raycast-only layer for invisible hit proxies (cameras render layer 0 only -> 0 GPU draw calls). */
+export const HIT_PROXY_LAYER = 2;
+
+export function createInstancedLedCapMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      attribute float aLit;
+      varying vec3 vLocal;
+      varying vec3 vNormalW;
+      varying vec3 vViewDir;
+      varying vec3 vColor;
+      varying float vLit;
+
+      void main() {
+        vLocal = position;
+        vLit = aLit;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(1.0);
+        #endif
+        #ifdef USE_INSTANCING
+          mat4 instModel = modelMatrix * instanceMatrix;
+        #else
+          mat4 instModel = modelMatrix;
+        #endif
+        vec4 wp = instModel * vec4(position, 1.0);
+        vNormalW = normalize(mat3(instModel) * normal);
+        vViewDir = normalize(cameraPosition - wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec3 vLocal;
+      varying vec3 vNormalW;
+      varying vec3 vViewDir;
+      varying vec3 vColor;
+      varying float vLit;
+
+      void main() {
+        if (vLit < 0.15) {
+          float ndl = max(dot(normalize(vNormalW), normalize(vec3(0.2, 0.85, 0.45))), 0.0);
+          vec3 offCol = vec3(0.10, 0.115, 0.14) * (0.68 + 0.42 * ndl);
+          gl_FragColor = vec4(offCol, 1.0);
+          return;
+        }
+
+        float d = length(vLocal.xy) / 0.0085;
+        float hotCenter = exp(-d * d * 1.35);
+        float omv = 1.0 - max(dot(normalize(vNormalW), normalize(vViewDir)), 0.0);
+        float rim = omv * omv;
+        float gain = mix(0.95, 1.85, clamp(vLit, 0.0, 1.0));
+        vec3 hdr = vColor * (gain + 0.38 * rim) + vec3(1.0, 0.99, 0.97) * hotCenter * (0.85 * vLit);
+        hdr = hdr / (hdr * 0.42 + vec3(0.48));
+        gl_FragColor = vec4(clamp(sqrt(max(hdr, vec3(0.0))), 0.0, 1.0), 1.0);
+      }
+    `,
+    toneMapped: false
+  });
+}
+
+export function createInstancedLedHaloMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      attribute float aLit;
+      varying vec2 vXY;
+      varying vec3 vColor;
+      varying float vLit;
+
+      void main() {
+        vLit = aLit;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(1.0);
+        #endif
+        if (aLit < 0.15) {
+          vXY = vec2(0.0);
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+        vXY = position.xy;
+        #ifdef USE_INSTANCING
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        #else
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+        #endif
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vXY;
+      varying vec3 vColor;
+      varying float vLit;
+
+      void main() {
+        if (vLit < 0.15) discard;
+        float r = length(vXY) / 0.028;
+        float halo = exp(-r * r * 3.0) * 1.08 + smoothstep(0.54, 0.24, r) * 0.45;
+        float intensity = halo * vLit;
+        gl_FragColor = vec4(vColor * intensity, clamp(intensity, 0.0, 1.0));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    toneMapped: false
+  });
+}
+
+export function createInstancedDialArcMaterial(toneMapped = true): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      attribute vec4 aArc;
+      varying vec2 vUnitXY;
+      varying vec3 vColor;
+      varying vec4 vArc;
+
+      void main() {
+        vUnitXY = position.xy;
+        vArc = aArc;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(1.0);
+        #endif
+        #ifdef USE_INSTANCING
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        #else
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+        #endif
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUnitXY;
+      varying vec3 vColor;
+      varying vec4 vArc;
+
+      void main() {
+        float span = vArc.w - vArc.z;
+        if (span < 0.002) discard;
+        float r = length(vUnitXY);
+        if (r < vArc.x || r > vArc.y) discard;
+        float ang = atan(vUnitXY.y, vUnitXY.x);
+        float rel = mod(ang - vArc.z + 12.5663706, 6.2831853);
+        if (rel > span) discard;
+        gl_FragColor = vec4(vColor, 1.0);
+        #include <colorspace_fragment>
+      }
+    `,
+    side: THREE.DoubleSide,
+    toneMapped
+  });
+}
+
+export function createInstancedJackHighlightMaterial(isLedCore: boolean): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      attribute float aIntensity;
+      varying vec3 vColor;
+      varying float vIntensity;
+
+      void main() {
+        vIntensity = aIntensity;
+        #ifdef USE_INSTANCING_COLOR
+          vColor = instanceColor;
+        #else
+          vColor = vec3(0.2, 0.9, 0.5);
+        #endif
+        #ifdef USE_INSTANCING
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        #else
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+        #endif
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: isLedCore
+      ? /* glsl */ `
+          varying vec3 vColor;
+          varying float vIntensity;
+          void main() {
+            vec3 col = vec3(0.95) + vColor * vIntensity;
+            col = col / (col + vec3(0.65));
+            gl_FragColor = vec4(sqrt(max(col, vec3(0.0))), 1.0);
+          }
+        `
+      : /* glsl */ `
+          varying vec3 vColor;
+          varying float vIntensity;
+          void main() {
+            vec3 col = vec3(0.08, 0.10, 0.14) + vColor * vIntensity;
+            col = col / (col + vec3(0.75));
+            gl_FragColor = vec4(sqrt(max(col, vec3(0.0))), 1.0);
+          }
+        `,
+    toneMapped: false
   });
 }

@@ -45,6 +45,7 @@ import {
 import {
   ModuleBuilder3D,
   type InteractiveControl3D,
+  type InteractiveStepPad3D,
   type SpatialInstrument3D
 } from './rack/ModuleBuilder3D.js';
 import {
@@ -56,7 +57,7 @@ import {
   propagateRackTransformToModules,
   solveMagneticModulePlacement
 } from './rack/PlacementSolver.js';
-import { createNeonFloorGridMaterial } from './shaders/materials.js';
+import { HIT_PROXY_LAYER, createNeonFloorGridMaterial } from './shaders/materials.js';
 import { FocusAndValueHUD3D } from './ui/FocusAndTooltip3D.js';
 import { PalettePreview3D } from './ui/PalettePreview3D.js';
 import { LeftHandPalette3D, PALETTE_WIDTH, type PaletteItemSpec } from './ui/LeftHandPalette3D.js';
@@ -312,8 +313,32 @@ export class ModularXRStage {
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
   private readonly tmpVecD = new THREE.Vector3();
+  private readonly tmpJackPos = new THREE.Vector3();
+  private readonly tmpJackNorm = new THREE.Vector3();
+  private readonly tmpJackClosest = new THREE.Vector3();
+  private readonly tmpCableP0 = new THREE.Vector3();
+  private readonly tmpCableN0 = new THREE.Vector3();
+  private readonly tmpCableP1 = new THREE.Vector3();
+  private readonly tmpCableN1 = new THREE.Vector3();
+  private readonly tmpCableEnd = new THREE.Vector3();
   private readonly zeroGInput: ZeroGInputState = { forward: 0, right: 0, ascend: 0, boost: false };
   private lastHoverRaycastMs = 0;
+  private lastXrHoverRaycastMs = 0;
+  private readonly lastXrHoverControls: [InteractiveControl3D | null, InteractiveControl3D | null] = [null, null];
+  private cachedPercTargets: SpatialInstrument3D[] = [];
+  private cachedInputJacks: JackWorldBinding[] = [];
+  private cachedOutputJacks: JackWorldBinding[] = [];
+  private cachedInputJackMeshes: THREE.Object3D[] = [];
+  private cachedOutputJackMeshes: THREE.Object3D[] = [];
+  private lastCandidateHighlightKey = '';
+  private lastSpatialPoseMs = -Infinity;
+  private lastSpatialPoseHash = '';
+  private readonly spatialLPos: [number, number, number] = [0, 0, 0];
+  private readonly spatialLFwd: [number, number, number] = [0, 0, -1];
+  private readonly spatialLUp: [number, number, number] = [0, 1, 0];
+  private readonly spatialSpkL: [number, number, number] = [0, 0, 0];
+  private readonly spatialSpkR: [number, number, number] = [0, 0, 0];
+  private readonly xrHandStates: Array<ReturnType<XrHandGestureDetector['update']> | null> = [null, null];
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -330,6 +355,9 @@ export class ModularXRStage {
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.02;
     this.renderer.xr.enabled = true;
+    this.renderer.xr.setFoveation(1.0);
+    // Allow raycaster to pick invisible layer-2 hit proxies while cameras render layer 0 only (0 GPU draw calls)
+    this.raycaster.layers.enable(HIT_PROXY_LAYER);
 
     this.scene.background = new THREE.Color(STUDIO_SURFACES.deepStageBg);
     this.scene.fog = new THREE.FogExp2(STUDIO_SURFACES.deepStageBg, 0.11);
@@ -495,7 +523,7 @@ export class ModularXRStage {
     this.neonRightLight.position.set(0.55, 1.58, -0.10);
     this.neonFrontLight = new THREE.PointLight('#00FF85', 0, 4.5, 1.5);
     this.neonFrontLight.position.set(-0.15, 1.32, 0.25);
-    this.scene.add(this.neonLeftLight, this.neonRightLight, this.neonFrontLight);
+    // Only attach point lights when a skin actually uses them so MeshStandardMaterial skips 3 point-light loops in studio_metal.
 
     const motes = createZeroGSpaceDustMotes(120);
     this.scene.add(motes.points);
@@ -793,6 +821,9 @@ export class ModularXRStage {
     this.showXrControlGlow(0, null, false);
     this.showXrControlGlow(1, null, false);
     this.xrMenuPress.fill(false);
+    this.lastXrHoverControls[0] = null;
+    this.lastXrHoverControls[1] = null;
+    this.lastXrHoverRaycastMs = 0;
   }
 
   private applyXrControlValue(control: InteractiveControl3D, value: number): void {
@@ -808,23 +839,30 @@ export class ModularXRStage {
     this.callbacks.onParamChange?.(control.nodeId, control.paramId, value);
   }
 
-  private updateXrControl(index: number): InteractiveControl3D | null {
+  private updateXrControl(index: number, allowHoverRaycast = true): InteractiveControl3D | null {
     const ctrl = this.xrControllers[index]!;
     if (!this.xrGripInputSources[index] || !ctrl.visible) {
       this.releaseXrControl(index);
       this.showXrControlGlow(index, null, false);
+      this.lastXrHoverControls[index] = null;
       return null;
     }
-    this.aimRayFromController(ctrl);
     const gesture = this.xrGestures[index];
     if (gesture) {
+      this.aimRayFromController(ctrl);
       this.applyXrControlValue(gesture.control, gesture.sample(this.raycaster.ray, this.getXrControlRotation(index)));
       this.updateDirectPinchVisual(index, gesture.control);
+      this.lastXrHoverControls[index] = gesture.control;
       return gesture.control;
     }
+    if (!allowHoverRaycast) {
+      return this.lastXrHoverControls[index] ?? null;
+    }
+    this.aimRayFromController(ctrl);
     const target = this.findXrControl(index)?.control;
     const available = target && !this.xrGestures.some((held) => held?.control === target) ? target : null;
     this.showXrControlGlow(index, available, false);
+    this.lastXrHoverControls[index] = available;
     return available;
   }
 
@@ -983,11 +1021,9 @@ export class ModularXRStage {
   }
 
   private findTargetJackFromRay(targetDir: 'input' | 'output'): JackWorldBinding | null {
-    const candidates = this.builder.jacksList.filter((j) => j.direction === targetDir);
-    const hits = this.raycaster.intersectObjects(
-      candidates.map((c) => c.mesh),
-      false
-    );
+    const candidates = targetDir === 'input' ? this.cachedInputJacks : this.cachedOutputJacks;
+    const candidateMeshes = targetDir === 'input' ? this.cachedInputJackMeshes : this.cachedOutputJackMeshes;
+    const hits = this.raycaster.intersectObjects(candidateMeshes, false);
     if (hits.length > 0) {
       const key = String(hits[0]!.object.userData.jackKey ?? '');
       const exact = this.builder.jackMap.get(key);
@@ -996,16 +1032,14 @@ export class ModularXRStage {
 
     // 26mm magnetic proximity snap cone around ray for effortless XR/desktop socket targeting
     let best: JackWorldBinding | null = null;
-    let bestDist = 0.026;
-    const jp = new THREE.Vector3();
-    const jn = new THREE.Vector3();
-    const closestPt = new THREE.Vector3();
-    for (const cand of candidates) {
-      cand.getWorldTransform(jp, jn);
-      this.raycaster.ray.closestPointToPoint(jp, closestPt);
-      const d = closestPt.distanceTo(jp);
-      if (d < bestDist) {
-        bestDist = d;
+    let bestDistSq = 0.026 * 0.026;
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      cand.getWorldTransform(this.tmpJackPos, this.tmpJackNorm);
+      this.raycaster.ray.closestPointToPoint(this.tmpJackPos, this.tmpJackClosest);
+      const dSq = this.tmpJackClosest.distanceToSquared(this.tmpJackPos);
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
         best = cand;
       }
     }
@@ -1013,54 +1047,60 @@ export class ModularXRStage {
   }
 
   private refreshCandidateSocketGlows(snappedTarget: JackWorldBinding | null): void {
-    if (!this.activeCableOp || !this.currentScene) {
-      for (const j of this.builder.jacksList) j.setCandidateHighlight('off');
-      return;
-    }
-    const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
-    const skipId = this.activeCableOp.relocatingCable?.id;
+    const hlKey = !this.activeCableOp || !this.currentScene
+      ? 'off'
+      : `${this.activeCableOp.anchorJack.nodeId}.${this.activeCableOp.anchorJack.portId}|${snappedTarget?.nodeId ?? ''}.${snappedTarget?.portId ?? ''}|${this.activeCableOp.relocatingCable?.id ?? ''}`;
+    if (hlKey === this.lastCandidateHighlightKey) return;
+    this.lastCandidateHighlightKey = hlKey;
 
-    for (const j of this.builder.jacksList) {
-      if (j.direction !== targetDir || j === this.activeCableOp.anchorJack) {
-        j.setCandidateHighlight('off');
-        continue;
+    this.builder.beginJackHighlightBatch();
+    try {
+      if (!this.activeCableOp || !this.currentScene) {
+        for (const j of this.builder.jacksList) j.setCandidateHighlight('off');
+        return;
       }
-      if (j === snappedTarget) {
-        j.setCandidateHighlight('snapped');
-        continue;
+      const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
+      const skipId = this.activeCableOp.relocatingCable?.id;
+
+      for (const j of this.builder.jacksList) {
+        if (j.direction !== targetDir || j === this.activeCableOp.anchorJack) {
+          j.setCandidateHighlight('off');
+          continue;
+        }
+        if (j === snappedTarget) {
+          j.setCandidateHighlight('snapped');
+          continue;
+        }
+        if (targetDir === 'input') {
+          const occupied = this.currentScene.cables.some(
+            (c) => c.id !== skipId && c.toNode === j.nodeId && c.toPort === j.portId
+          );
+          j.setCandidateHighlight(occupied ? 'replace' : 'available');
+        } else {
+          j.setCandidateHighlight('available');
+        }
       }
-      if (targetDir === 'input') {
-        const occupied = this.currentScene.cables.some(
-          (c) => c.id !== skipId && c.toNode === j.nodeId && c.toPort === j.portId
-        );
-        j.setCandidateHighlight(occupied ? 'replace' : 'available');
-      } else {
-        j.setCandidateHighlight('available');
-      }
+    } finally {
+      this.builder.endJackHighlightBatch();
     }
   }
 
   private updateCableGhostFromRay(): void {
     if (!this.activeCableOp) return;
-    const p0 = new THREE.Vector3();
-    const n0 = new THREE.Vector3();
-    this.activeCableOp.anchorJack.getWorldTransform(p0, n0);
+    this.activeCableOp.anchorJack.getWorldTransform(this.tmpCableP0, this.tmpCableN0);
 
     const targetDir = this.activeCableOp.anchorJack.direction === 'output' ? 'input' : 'output';
     const snapped = this.findTargetJackFromRay(targetDir);
     this.refreshCandidateSocketGlows(snapped);
 
     if (snapped) {
-      const p1 = new THREE.Vector3();
-      const n1 = new THREE.Vector3();
-      snapped.getWorldTransform(p1, n1);
-      this.cables3D.updateGhostCable(p0, n0, p1, n1, this.activeCableOp.colorHex);
+      snapped.getWorldTransform(this.tmpCableP1, this.tmpCableN1);
+      this.cables3D.updateGhostCable(this.tmpCableP0, this.tmpCableN0, this.tmpCableP1, this.tmpCableN1, this.activeCableOp.colorHex);
     } else {
       const camPos = this.camera.getWorldPosition(this.tmpCamPos);
-      const dist = Math.max(0.25, Math.min(1.4, p0.distanceTo(camPos)));
-      const end = new THREE.Vector3();
-      this.raycaster.ray.at(dist, end);
-      this.cables3D.updateGhostCable(p0, n0, end, null, this.activeCableOp.colorHex);
+      const dist = Math.max(0.25, Math.min(1.4, this.tmpCableP0.distanceTo(camPos)));
+      this.raycaster.ray.at(dist, this.tmpCableEnd);
+      this.cables3D.updateGhostCable(this.tmpCableP0, this.tmpCableN0, this.tmpCableEnd, null, this.activeCableOp.colorHex);
     }
   }
 
@@ -1788,6 +1828,7 @@ export class ModularXRStage {
       this.builder.stageRoot.attach(mv.root);
       mv.root.position.copy(wp);
       mv.root.rotation.copy(we);
+      this.builder.syncInstanceMatrices();
     }
   }
 
@@ -1825,6 +1866,7 @@ export class ModularXRStage {
       const rack = this.currentScene.racks?.find((r) => r.id === rackId);
       if (rack) {
         propagateRackTransformToModules(this.currentScene, rack);
+        this.builder.syncInstanceMatrices();
         this.cables3D.refreshTransforms(this.builder.jackMap);
         this.syncTargetRackUI();
         this.history.commitTransaction(this.currentScene);
@@ -1898,7 +1940,32 @@ export class ModularXRStage {
       ...this.builder.jackHitMeshes,
       ...this.builder.controls.filter((control) => control.kind === 'led_button').map((control) => control.hitMesh)
     ];
+    this.cachedPercTargets = this.builder.spatialInstruments.filter((sp) => sp.typeId === 'SpatialPercPads');
+    this.cachedInputJacks = [];
+    this.cachedOutputJacks = [];
+    this.cachedInputJackMeshes = [];
+    this.cachedOutputJackMeshes = [];
+    for (const j of this.builder.jacksList) {
+      if (j.direction === 'input') {
+        this.cachedInputJacks.push(j);
+        this.cachedInputJackMeshes.push(j.mesh);
+      } else {
+        this.cachedOutputJacks.push(j);
+        this.cachedOutputJackMeshes.push(j.mesh);
+      }
+    }
+    this.lastCandidateHighlightKey = '';
+    this.lastSpatialPoseHash = '';
     this.scene.updateMatrixWorld(true);
+  }
+
+  private resolveStepPadHit(hit: THREE.Intersection): InteractiveStepPad3D | undefined {
+    const padsArr = hit.object.userData.seqPads as InteractiveStepPad3D[] | undefined;
+    if (padsArr && typeof hit.instanceId === 'number') {
+      return padsArr[hit.instanceId];
+    }
+    const key = String(hit.object.userData.seqPadKey ?? '');
+    return this.builder.stepPadsByKey.get(key);
   }
 
   syncControlsFromScene(): void {
@@ -2026,6 +2093,7 @@ export class ModularXRStage {
     }
 
     if (this.neonLeftLight && this.neonRightLight && this.neonFrontLight) {
+      const lights = [this.neonLeftLight, this.neonRightLight, this.neonFrontLight];
       if (skin.id === 'neon_preview') {
         this.neonLeftLight.color.set('#00F0FF');
         this.neonRightLight.color.set('#FF1E8A');
@@ -2033,6 +2101,9 @@ export class ModularXRStage {
         this.neonLeftLight.intensity = 2.4;
         this.neonRightLight.intensity = 2.2;
         this.neonFrontLight.intensity = 1.4;
+        for (const l of lights) {
+          if (!l.parent) this.scene.add(l);
+        }
       } else if (skin.id === 'pastel_ceramic') {
         this.neonLeftLight.color.set('#7DD3FC');
         this.neonRightLight.color.set('#FDA4AF');
@@ -2040,10 +2111,16 @@ export class ModularXRStage {
         this.neonLeftLight.intensity = 1.1;
         this.neonRightLight.intensity = 1.0;
         this.neonFrontLight.intensity = 0.7;
+        for (const l of lights) {
+          if (!l.parent) this.scene.add(l);
+        }
       } else {
         this.neonLeftLight.intensity = 0;
         this.neonRightLight.intensity = 0;
         this.neonFrontLight.intensity = 0;
+        for (const l of lights) {
+          if (l.parent) l.removeFromParent();
+        }
       }
     }
   }
@@ -2128,7 +2205,24 @@ export class ModularXRStage {
       this.applyStageBackdrop('vr');
       this.locomotion.rigGroup.position.set(0, 1.34, 0.52);
     });
+    this.renderer.xr.setFoveation(1.0);
     await this.renderer.xr.setSession(session);
+    this.renderer.xr.setFoveation(1.0);
+    // Request 120Hz (or highest supported refresh rate <= 120Hz) on standalone WebXR headsets
+    const xrSessionExt = session as XRSession & {
+      supportedFrameRates?: Float32Array;
+      updateTargetFrameRate?: (rate: number) => Promise<void>;
+    };
+    if (xrSessionExt.supportedFrameRates && xrSessionExt.updateTargetFrameRate) {
+      let targetRate = 0;
+      for (let i = 0; i < xrSessionExt.supportedFrameRates.length; i++) {
+        const rate = xrSessionExt.supportedFrameRates[i]!;
+        if (rate <= 120 && rate > targetRate) targetRate = rate;
+      }
+      if (targetRate > 0) {
+        await xrSessionExt.updateTargetFrameRate(targetRate).catch(() => {});
+      }
+    }
     return true;
   }
 
@@ -2261,8 +2355,7 @@ export class ModularXRStage {
 
     const padHits = this.raycaster.intersectObjects(this.builder.stepPadHitMeshes, false);
     if (padHits.length > 0) {
-      const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
-      const pad = this.builder.stepPadsByKey.get(key);
+      const pad = this.resolveStepPadHit(padHits[0]!);
       if (pad) {
         this.focusHud.showOnTarget(
           pad.hitMesh,
@@ -2733,8 +2826,7 @@ export class ModularXRStage {
     // 6. MatrixSeq16x4 step pads
     const padHits = this.raycaster.intersectObjects(this.builder.stepPadHitMeshes, false);
     if (padHits.length > 0) {
-      const key = String(padHits[0]!.object.userData.seqPadKey ?? '');
-      const pad = this.builder.stepPadsByKey.get(key);
+      const pad = this.resolveStepPadHit(padHits[0]!);
       if (pad) {
         const nextState = (pad.state + 1) % 3;
         this.history.recordMutation(
@@ -2976,6 +3068,7 @@ export class ModularXRStage {
         const nextY = Math.max(0.25, mv.root.position.y + delta.y);
         mv.root.position.set(mv.root.position.x + delta.x, nextY, mv.root.position.z + delta.z);
         mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+        this.builder.syncInstanceMatrices();
         this.cables3D.refreshTransforms(this.builder.jackMap);
         this.updateGrabFocusHud();
       }
@@ -2988,6 +3081,7 @@ export class ModularXRStage {
         rEntry.group.position.set(rEntry.group.position.x + delta.x, nextY, rEntry.group.position.z + delta.z);
         rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
         propagateRackTransformToModules(this.currentScene, rack);
+        this.builder.syncInstanceMatrices();
         this.cables3D.refreshTransforms(this.builder.jackMap);
         this.syncTargetRackUI();
         this.updateGrabFocusHud();
@@ -3166,6 +3260,7 @@ export class ModularXRStage {
           if (mv && mod) {
             mv.root.position.set(pt.x, Math.max(0.25, pt.y), pt.z);
             mod.position = [mv.root.position.x, mv.root.position.y, mv.root.position.z];
+            this.builder.syncInstanceMatrices();
             this.cables3D.refreshTransforms(this.builder.jackMap);
             this.updateGrabFocusHud();
           }
@@ -3180,6 +3275,7 @@ export class ModularXRStage {
             rEntry.group.position.set(pt.x, Math.max(1.06, pt.y), pt.z);
             rack.position = [rEntry.group.position.x, rEntry.group.position.y, rEntry.group.position.z];
             propagateRackTransformToModules(this.currentScene, rack);
+            this.builder.syncInstanceMatrices();
             this.cables3D.refreshTransforms(this.builder.jackMap);
             this.syncTargetRackUI();
             this.updateGrabFocusHud();
@@ -3778,10 +3874,11 @@ export class ModularXRStage {
       // Dual-hand drumstick velocity strike detection against SpatialPercPads normal planes
       const percTargets =
         this.xrControllerModes[leftIdx] === 'drumstick' || this.xrControllerModes[rightIdx] === 'drumstick'
-          ? this.builder.spatialInstruments.filter((sp) => sp.typeId === 'SpatialPercPads')
+          ? this.cachedPercTargets
           : null;
       if (percTargets && percTargets.length > 0) {
-        for (const ci of [leftIdx, rightIdx]) {
+        for (let hi = 0; hi < 2; hi++) {
+          const ci = hi === 0 ? leftIdx : rightIdx;
           const ctrl = this.xrControllers[ci];
           const visual = this.xrControllerVisuals[ci];
           const detector = this.percStrikeDetectors[ci];
@@ -3835,6 +3932,7 @@ export class ModularXRStage {
             this.tmpEuler.setFromQuaternion(this.tmpQuat, 'XYZ');
             mod.rotation = [this.tmpEuler.x, this.tmpEuler.y, this.tmpEuler.z];
           }
+          this.builder.syncInstanceMatrices();
           this.cables3D.refreshTransforms(this.builder.jackMap);
           this.updateGrabFocusHud();
         }
@@ -3862,35 +3960,44 @@ export class ModularXRStage {
             rack.rotation = [this.tmpEuler.x, this.tmpEuler.y, this.tmpEuler.z];
           }
           propagateRackTransformToModules(this.currentScene, rack);
+          this.builder.syncInstanceMatrices();
           this.cables3D.refreshTransforms(this.builder.jackMap);
           this.syncTargetRackUI();
           this.updateGrabFocusHud();
         }
       }
 
-      const otherControl = this.updateXrControl(1 - domIdx);
-      const domControl = this.updateXrControl(domIdx);
+      // Active control gestures run at full 120Hz; idle hover raycasting is throttled to ~30Hz (33ms)
+      const shouldHoverRaycast = nowMs - this.lastXrHoverRaycastMs >= 33;
+      if (shouldHoverRaycast) this.lastXrHoverRaycastMs = nowMs;
+
+      const otherControl = this.updateXrControl(1 - domIdx, shouldHoverRaycast);
+      const domControl = this.updateXrControl(domIdx, shouldHoverRaycast);
       this.updateXrHandTracking(dt, tSec, domIdx, offIdx);
       if (!this.xrLocomotionGrab && !this.activeCableOp && !this.xrMovingModuleId && !this.xrMovingRackId) {
-        const focusedControl = this.xrGestures[domIdx]?.control ??
-          this.xrGestures[1 - domIdx]?.control ?? domControl ?? otherControl;
+        const activeGestureControl = this.xrGestures[domIdx]?.control ?? this.xrGestures[1 - domIdx]?.control;
+        const focusedControl = activeGestureControl ?? domControl ?? otherControl;
         if (focusedControl) {
-          this.focusHud.showOnTarget(
-            focusedControl.hitMesh,
-            this.camera,
-            `${focusedControl.nodeId.toUpperCase()} · ${focusedControl.label}`,
-            this.formatControlReadout(focusedControl, focusedControl.value),
-            focusedControl.color,
-            false
-          );
-        } else if (domCtrl.visible) {
-          this.aimRayFromController(domCtrl);
-          this.updateHoverFocus(true);
-        } else if (offCtrl.visible) {
-          this.aimRayFromController(offCtrl);
-          this.updateHoverFocus(true);
-        } else {
-          this.focusHud.hide();
+          if (activeGestureControl || shouldHoverRaycast) {
+            this.focusHud.showOnTarget(
+              focusedControl.hitMesh,
+              this.camera,
+              `${focusedControl.nodeId.toUpperCase()} · ${focusedControl.label}`,
+              this.formatControlReadout(focusedControl, focusedControl.value),
+              focusedControl.color,
+              Boolean(activeGestureControl)
+            );
+          }
+        } else if (shouldHoverRaycast) {
+          if (domCtrl.visible) {
+            this.aimRayFromController(domCtrl);
+            this.updateHoverFocus(true);
+          } else if (offCtrl.visible) {
+            this.aimRayFromController(offCtrl);
+            this.updateHoverFocus(true);
+          } else {
+            this.focusHud.hide();
+          }
         }
       }
     }
@@ -3948,18 +4055,47 @@ export class ModularXRStage {
 
     // SampleBrowser3D auditions strictly on Click / Trigger (no hover auto-preview)
 
-    if (this.callbacks.onSpatialPoseFrame) {
+    if (this.callbacks.onSpatialPoseFrame && nowMs - this.lastSpatialPoseMs >= 33) {
+      this.lastSpatialPoseMs = nowMs;
       this.camera.getWorldPosition(this.tmpCamPos);
       this.camera.getWorldDirection(this.tmpCamFwd);
       this.tmpCamUp.set(0, 1, 0).applyQuaternion(this.camera.getWorldQuaternion(this.tmpQuat)).normalize();
       const [spkL, spkR] = this.builder.getSpeakerWorldPositions();
-      this.callbacks.onSpatialPoseFrame(
-        [this.tmpCamPos.x, this.tmpCamPos.y, this.tmpCamPos.z],
-        [this.tmpCamFwd.x, this.tmpCamFwd.y, this.tmpCamFwd.z],
-        [this.tmpCamUp.x, this.tmpCamUp.y, this.tmpCamUp.z],
-        spkL ? [spkL.x, spkL.y, spkL.z] : undefined,
-        spkR ? [spkR.x, spkR.y, spkR.z] : undefined
-      );
+      const q = (v: number) => Math.round(v * 500);
+      const hash = `${q(this.tmpCamPos.x)},${q(this.tmpCamPos.y)},${q(this.tmpCamPos.z)}|${q(this.tmpCamFwd.x)},${q(this.tmpCamFwd.y)},${q(this.tmpCamFwd.z)}|${spkL ? `${q(spkL.x)},${q(spkL.y)},${q(spkL.z)}` : ''}|${spkR ? `${q(spkR.x)},${q(spkR.y)},${q(spkR.z)}` : ''}`;
+      if (hash !== this.lastSpatialPoseHash) {
+        this.lastSpatialPoseHash = hash;
+        this.spatialLPos[0] = this.tmpCamPos.x;
+        this.spatialLPos[1] = this.tmpCamPos.y;
+        this.spatialLPos[2] = this.tmpCamPos.z;
+        this.spatialLFwd[0] = this.tmpCamFwd.x;
+        this.spatialLFwd[1] = this.tmpCamFwd.y;
+        this.spatialLFwd[2] = this.tmpCamFwd.z;
+        this.spatialLUp[0] = this.tmpCamUp.x;
+        this.spatialLUp[1] = this.tmpCamUp.y;
+        this.spatialLUp[2] = this.tmpCamUp.z;
+        let outSpkL: [number, number, number] | undefined;
+        let outSpkR: [number, number, number] | undefined;
+        if (spkL) {
+          this.spatialSpkL[0] = spkL.x;
+          this.spatialSpkL[1] = spkL.y;
+          this.spatialSpkL[2] = spkL.z;
+          outSpkL = this.spatialSpkL;
+        }
+        if (spkR) {
+          this.spatialSpkR[0] = spkR.x;
+          this.spatialSpkR[1] = spkR.y;
+          this.spatialSpkR[2] = spkR.z;
+          outSpkR = this.spatialSpkR;
+        }
+        this.callbacks.onSpatialPoseFrame(
+          this.spatialLPos,
+          this.spatialLFwd,
+          this.spatialLUp,
+          outSpkL,
+          outSpkR
+        );
+      }
     }
 
     const telemetry = this.callbacks.onReadTelemetry?.();
@@ -4023,9 +4159,11 @@ export class ModularXRStage {
     const activeCam: THREE.Camera = this.renderer.xr.getCamera();
     activeCam.getWorldPosition(this.tmpCamPos);
     activeCam.getWorldQuaternion(this.tmpHandQuat);
-    const percTargets = this.builder.spatialInstruments.filter((sp) => sp.typeId === 'SpatialPercPads');
+    const percTargets = this.cachedPercTargets;
 
-    const states: Array<ReturnType<XrHandGestureDetector['update']> | null> = [null, null];
+    const states = this.xrHandStates;
+    states[0] = null;
+    states[1] = null;
 
     for (let ci = 0; ci < 2; ci++) {
       const visual = this.xrHandVisuals[ci];
@@ -4041,7 +4179,8 @@ export class ModularXRStage {
       }
 
       const jointMap = this.xrHandJointMaps[ci]!;
-      for (const [jName, jSpace] of Object.entries(joints)) {
+      for (const jName in joints) {
+        const jSpace = joints[jName as XRHandJoint];
         if (!jSpace) continue;
         let v = jointMap.get(jName);
         if (!v) {

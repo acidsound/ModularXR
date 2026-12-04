@@ -16,7 +16,13 @@ import {
 } from '../assets/KitAssetLoader.js';
 import type { JackCandidateGlowState, JackWorldBinding } from '../cables/CableSystem3D.js';
 import {
+  HIT_PROXY_LAYER,
+  createContactAoMaterial,
   createFerrofluidMaterial,
+  createInstancedDialArcMaterial,
+  createInstancedJackHighlightMaterial,
+  createInstancedLedCapMaterial,
+  createInstancedLedHaloMaterial,
   createLedCapMaterial,
   createLedHaloMaterial,
   createPreviewSolidMaterial
@@ -387,6 +393,112 @@ function descriptorFromManifest(manifest: MxPluginManifest): ModuleDescriptor {
   };
 }
 
+interface SilkscreenLabelSpec {
+  text: string;
+  x: number;
+  y: number;
+  widthM: number;
+  heightM: number;
+  isTitle?: boolean;
+}
+
+interface SilkscreenTickSpec {
+  x0: number;
+  x1: number;
+  y: number;
+  halfStroke: number;
+}
+
+interface ModuleSilkscreenCollector {
+  labels: SilkscreenLabelSpec[];
+  ticks: SilkscreenTickSpec[];
+}
+
+function createModuleSilkscreenMesh(
+  modId: string,
+  panelW: number,
+  panelH: number,
+  darkInk: boolean,
+  previewFont: boolean,
+  collector: ModuleSilkscreenCollector
+): THREE.Mesh {
+  let tex: THREE.CanvasTexture | null = null;
+  if (typeof document !== 'undefined') {
+    const canvasH = 512;
+    const canvasW = Math.max(128, Math.round(canvasH * (panelW / panelH)));
+    const canvas = document.createElement('canvas');
+    canvas.width = canvasW;
+    canvas.height = canvasH;
+    const ctx = canvas.getContext('2d')!;
+    const ink = darkInk ? '#12151B' : '#EEF2F7';
+    ctx.fillStyle = ink;
+
+    for (const tick of collector.ticks) {
+      const px0 = ((tick.x0 + panelW * 0.5) / panelW) * canvasW;
+      const px1 = ((tick.x1 + panelW * 0.5) / panelW) * canvasW;
+      const py = ((panelH * 0.5 - tick.y) / panelH) * canvasH;
+      const ph = Math.max(1.5, ((tick.halfStroke * 2) / panelH) * canvasH);
+      ctx.fillRect(px0, py - ph * 0.5, Math.max(1, px1 - px0), ph);
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const lbl of collector.labels) {
+      const px = ((lbl.x + panelW * 0.5) / panelW) * canvasW;
+      const py = ((panelH * 0.5 - lbl.y) / panelH) * canvasH;
+      const boxW = (lbl.widthM / panelW) * canvasW;
+      const boxH = (lbl.heightM / panelH) * canvasH;
+      const fontPx = Math.max(
+        10,
+        Math.round(boxH * (lbl.isTitle ? 0.62 : previewFont ? 0.50 : 0.48))
+      );
+      ctx.font = textFont(previewFont ? 700 : 800, fontPx);
+      ctx.fillText(lbl.text, px, py, boxW * 0.96);
+    }
+
+    tex = createTextTexture(canvas);
+  }
+
+  const geom = new THREE.PlaneGeometry(panelW, panelH);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: !previewFont
+  });
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.name = `label_silkscreen_${modId}`;
+  mesh.position.set(0, 0, 0.0051);
+  return mesh;
+}
+
+interface InstanceBucket {
+  key: string;
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material;
+  usesColor: boolean;
+  attrKind: 'none' | 'lit' | 'arc';
+  renderOrder: number;
+  handles: InstanceHandle[];
+  mesh: THREE.InstancedMesh | null;
+  attr: THREE.InstancedBufferAttribute | null;
+}
+
+interface InstanceHandle {
+  bucket: InstanceBucket;
+  index: number;
+  anchor: THREE.Object3D;
+  localMatrix: THREE.Matrix4 | null;
+  color: THREE.Color;
+  lit: number;
+  arc: [number, number, number, number];
+}
+
+const VU_COLOR_OFF = new THREE.Color('#141820');
+const VU_COLOR_LOW = new THREE.Color(STUDIO_PALETTE_5[3].hex);
+const VU_COLOR_MID = new THREE.Color(STUDIO_PALETTE_5[2].hex);
+const VU_COLOR_HI = new THREE.Color(STUDIO_PALETTE_5[1].hex);
+
 export class ModuleBuilder3D {
   readonly stageRoot = new THREE.Group();
   readonly controls: InteractiveControl3D[] = [];
@@ -415,8 +527,7 @@ export class ModuleBuilder3D {
   readonly speakers: Array<{ nodeId: string; cone: THREE.Object3D; root: THREE.Object3D }> = [];
   readonly seqNodes: Array<{ nodeId: string; nodeIndex: number; lastActiveStep: number }> = [];
   readonly vuLadders: Array<{
-    segmentsL: THREE.MeshBasicMaterial[];
-    segmentsR: THREE.MeshBasicMaterial[];
+    instanced: THREE.InstancedMesh;
     lastLitL: number;
     lastLitR: number;
     lastPeakL: number;
@@ -425,6 +536,11 @@ export class ModuleBuilder3D {
 
   private readonly tmpSpkPos0 = new THREE.Vector3();
   private readonly tmpSpkPos1 = new THREE.Vector3();
+  private readonly tmpColor = new THREE.Color();
+  private readonly tmpMatA = new THREE.Matrix4();
+  private readonly tmpMatB = new THREE.Matrix4();
+  private readonly tmpMatC = new THREE.Matrix4();
+  private readonly invStageMatrix = new THREE.Matrix4();
   private readonly moduleById = new Map<string, MxrModuleNode>();
 
   private readonly rowHeightM = ROW_HEIGHT_3U_M;
@@ -433,15 +549,442 @@ export class ModuleBuilder3D {
   private readonly previewMats: SharedKitMaterials;
   private mats: SharedKitMaterials;
   private activeSkinId: StageSkinId = 'studio_metal';
+  private readonly stageInstancing: boolean;
+
+  // Shared builder-owned geometries & materials (disposed only in dispose(), never per rebuild)
+  private readonly sharedHitPlaneGeom = new THREE.PlaneGeometry(1, 1);
+  private readonly sharedUnitQuadGeom = new THREE.PlaneGeometry(2, 2);
+  private readonly sharedHaloQuadGeom = new THREE.PlaneGeometry(0.058, 0.058);
+  private readonly sharedAoQuadGeom = new THREE.PlaneGeometry(1, 1);
+  private readonly sharedJackRingGeom = makeFlatArcGeometry(0.0102, 0.0120, 0, Math.PI * 2, 18);
+  private readonly sharedZeroMarkGeom = new THREE.PlaneGeometry(0.008, 0.009);
+  private readonly sharedOwnedGeometries: Set<THREE.BufferGeometry>;
+
+  private readonly sharedHitProxyMat = new THREE.MeshBasicMaterial({
+    colorWrite: false,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  private readonly sharedContactAoMat = createContactAoMaterial();
+  private readonly sharedDialCapPbrMat = new THREE.MeshStandardMaterial({
+    color: '#232833',
+    roughness: 0.42,
+    metalness: 0.25,
+    vertexColors: true
+  });
+  private readonly sharedDialCapPreviewMat = createPreviewSolidMaterial({
+    baseColor: [0.11, 0.125, 0.16],
+    metalness: 0.55,
+    roughness: 0.36
+  });
+  private readonly sharedNeonSkirtMat = createPreviewSolidMaterial({
+    baseColor: [1, 1, 1],
+    metalness: 0.65,
+    roughness: 0.28,
+    emissive: [1, 1, 1],
+    neonGlow: 0.22
+  });
+  private readonly sharedJackBoreIdleMat = new THREE.MeshStandardMaterial({
+    color: '#1A202B',
+    emissive: '#000000',
+    emissiveIntensity: 0.0,
+    metalness: 0.68,
+    roughness: 0.38,
+    vertexColors: true
+  });
+  private readonly sharedJackLedIdleMat = new THREE.MeshStandardMaterial({
+    color: '#020305',
+    emissive: '#000000',
+    emissiveIntensity: 0.0,
+    roughness: 0.25,
+    metalness: 0.1
+  });
+  private readonly sharedBasicWhiteToneMapped = new THREE.MeshBasicMaterial({
+    color: '#ffffff',
+    toneMapped: true
+  });
+  private readonly sharedBasicWhiteUnmapped = new THREE.MeshBasicMaterial({
+    color: '#ffffff',
+    toneMapped: false
+  });
+  private readonly sharedInstancedLedCapMat = createInstancedLedCapMaterial();
+  private readonly sharedInstancedLedHaloMat = createInstancedLedHaloMaterial();
+  private readonly sharedInstancedDialArcMatTone = createInstancedDialArcMaterial(true);
+  private readonly sharedInstancedDialArcMatRaw = createInstancedDialArcMaterial(false);
+  private readonly sharedJackHlBoreMat = createInstancedJackHighlightMaterial(false);
+  private readonly sharedJackHlLedMat = createInstancedJackHighlightMaterial(true);
+  private readonly zeroMarkMats = new Map<string, THREE.MeshBasicMaterial>();
+  private readonly sharedOwnedMaterials: Set<THREE.Material>;
+
+  // Stage-wide hardware instancing state (rebuilt per rebuildScene)
+  private readonly instancedGroup = new THREE.Group();
+  private readonly instanceBuckets = new Map<string, InstanceBucket>();
+  private readonly activeJackHighlights = new Map<
+    string,
+    { anchor: THREE.Object3D; state: Exclude<JackCandidateGlowState, 'off'> }
+  >();
+  private jackHlBoreMesh: THREE.InstancedMesh | null = null;
+  private jackHlBoreAttr: THREE.InstancedBufferAttribute | null = null;
+  private jackHlLedMesh: THREE.InstancedMesh | null = null;
+  private jackHlLedAttr: THREE.InstancedBufferAttribute | null = null;
+  private jackHlHaloMesh: THREE.InstancedMesh | null = null;
+  private jackHlHaloAttr: THREE.InstancedBufferAttribute | null = null;
+  private jackHighlightBatchDepth = 0;
+  private jackHighlightDirty = false;
 
   constructor(
     private readonly kit: KitAssetLoader,
-    pbrMats: SharedKitMaterials
+    pbrMats: SharedKitMaterials,
+    opts?: { stageInstancing?: boolean }
   ) {
     this.pbrMats = pbrMats;
     this.previewMats = createPreviewKitMaterials();
     this.mats = pbrMats;
+    this.stageInstancing = opts?.stageInstancing ?? true;
     this.stageRoot.name = 'modularxr_rack_and_stage';
+    this.instancedGroup.name = 'stage_hardware_instances';
+
+    this.sharedOwnedGeometries = new Set([
+      this.sharedHitPlaneGeom,
+      this.sharedUnitQuadGeom,
+      this.sharedHaloQuadGeom,
+      this.sharedAoQuadGeom,
+      this.sharedJackRingGeom,
+      this.sharedZeroMarkGeom
+    ]);
+    this.sharedOwnedMaterials = new Set([
+      this.sharedHitProxyMat,
+      this.sharedContactAoMat,
+      this.sharedDialCapPbrMat,
+      this.sharedDialCapPreviewMat,
+      this.sharedNeonSkirtMat,
+      this.sharedJackBoreIdleMat,
+      this.sharedJackLedIdleMat,
+      this.sharedBasicWhiteToneMapped,
+      this.sharedBasicWhiteUnmapped,
+      this.sharedInstancedLedCapMat,
+      this.sharedInstancedLedHaloMat,
+      this.sharedInstancedDialArcMatTone,
+      this.sharedInstancedDialArcMatRaw,
+      this.sharedJackHlBoreMat,
+      this.sharedJackHlLedMat
+    ]);
+  }
+
+  private getZeroMarkMaterial(darkInk: boolean, previewFont: boolean): THREE.MeshBasicMaterial {
+    const key = `${darkInk ? 1 : 0}_${previewFont ? 1 : 0}`;
+    let mat = this.zeroMarkMats.get(key);
+    if (!mat) {
+      let tex: THREE.CanvasTexture | null = null;
+      if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = darkInk ? '#12151B' : '#EEF2F7';
+        ctx.font = textFont(previewFont ? 700 : 800, 38);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('0', 32, 33);
+        tex = createTextTexture(canvas);
+      }
+      mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: !previewFont
+      });
+      this.zeroMarkMats.set(key, mat);
+      this.sharedOwnedMaterials.add(mat);
+    }
+    return mat;
+  }
+
+  private addInstancedPart(
+    key: string,
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material,
+    anchor: THREE.Object3D,
+    opts?: {
+      localMatrix?: THREE.Matrix4 | null;
+      colorHex?: string;
+      attrKind?: 'none' | 'lit' | 'arc';
+      lit?: number;
+      arc?: [number, number, number, number];
+      renderOrder?: number;
+    }
+  ): InstanceHandle {
+    let bucket = this.instanceBuckets.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        geometry,
+        material,
+        usesColor: Boolean(opts?.colorHex),
+        attrKind: opts?.attrKind ?? 'none',
+        renderOrder: opts?.renderOrder ?? 0,
+        handles: [],
+        mesh: null,
+        attr: null
+      };
+      this.instanceBuckets.set(key, bucket);
+    } else if (opts?.colorHex) {
+      bucket.usesColor = true;
+    }
+    const handle: InstanceHandle = {
+      bucket,
+      index: bucket.handles.length,
+      anchor,
+      localMatrix: opts?.localMatrix ?? null,
+      color: new THREE.Color(opts?.colorHex ?? '#ffffff'),
+      lit: opts?.lit ?? 0,
+      arc: opts?.arc ?? [0.85, 1.0, 0, 0]
+    };
+    bucket.handles.push(handle);
+    return handle;
+  }
+
+  private syncHandleMatrix(h: InstanceHandle): void {
+    const mesh = h.bucket.mesh;
+    if (!mesh) return;
+    h.anchor.updateWorldMatrix(true, false);
+    if (h.localMatrix) {
+      this.tmpMatA.multiplyMatrices(h.anchor.matrixWorld, h.localMatrix);
+      this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+    } else {
+      this.tmpMatB.multiplyMatrices(this.invStageMatrix, h.anchor.matrixWorld);
+    }
+    mesh.setMatrixAt(h.index, this.tmpMatB);
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  private updateHandleColor(h: InstanceHandle, hex: string): void {
+    h.color.set(hex);
+    if (h.bucket.mesh) {
+      h.bucket.mesh.setColorAt(h.index, h.color);
+      if (h.bucket.mesh.instanceColor) h.bucket.mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private updateHandleLit(h: InstanceHandle, lit: number): void {
+    h.lit = lit;
+    if (h.bucket.attr) {
+      h.bucket.attr.setX(h.index, lit);
+      h.bucket.attr.needsUpdate = true;
+    }
+  }
+
+  private updateHandleArc(h: InstanceHandle, rInNorm: number, rOutNorm: number, a0: number, a1: number): void {
+    h.arc[0] = rInNorm;
+    h.arc[1] = rOutNorm;
+    h.arc[2] = a0;
+    h.arc[3] = a1;
+    if (h.bucket.attr) {
+      h.bucket.attr.setXYZW(h.index, rInNorm, rOutNorm, a0, a1);
+      h.bucket.attr.needsUpdate = true;
+    }
+  }
+
+  private finalizeHardwareInstances(): void {
+    if (!this.stageInstancing) return;
+    this.stageRoot.updateMatrixWorld(true);
+    this.invStageMatrix.copy(this.stageRoot.matrixWorld).invert();
+
+    for (const bucket of this.instanceBuckets.values()) {
+      const count = bucket.handles.length;
+      if (count === 0) continue;
+
+      let geom = bucket.geometry;
+      let attr: THREE.InstancedBufferAttribute | null = null;
+      if (bucket.attrKind === 'lit') {
+        geom = bucket.geometry.clone();
+        const arr = new Float32Array(count);
+        for (let i = 0; i < count; i++) arr[i] = bucket.handles[i]!.lit;
+        attr = new THREE.InstancedBufferAttribute(arr, 1);
+        geom.setAttribute('aLit', attr);
+      } else if (bucket.attrKind === 'arc') {
+        geom = bucket.geometry.clone();
+        const arr = new Float32Array(count * 4);
+        for (let i = 0; i < count; i++) {
+          const a = bucket.handles[i]!.arc;
+          arr[i * 4] = a[0];
+          arr[i * 4 + 1] = a[1];
+          arr[i * 4 + 2] = a[2];
+          arr[i * 4 + 3] = a[3];
+        }
+        attr = new THREE.InstancedBufferAttribute(arr, 4);
+        geom.setAttribute('aArc', attr);
+      }
+
+      const inst = new THREE.InstancedMesh(geom, bucket.material, count);
+      inst.name = `inst_${bucket.key}`;
+      inst.frustumCulled = false;
+      if (bucket.renderOrder !== 0) inst.renderOrder = bucket.renderOrder;
+
+      for (let i = 0; i < count; i++) {
+        const h = bucket.handles[i]!;
+        if (h.localMatrix) {
+          this.tmpMatA.multiplyMatrices(h.anchor.matrixWorld, h.localMatrix);
+          this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+        } else {
+          this.tmpMatB.multiplyMatrices(this.invStageMatrix, h.anchor.matrixWorld);
+        }
+        inst.setMatrixAt(i, this.tmpMatB);
+        if (bucket.usesColor) {
+          inst.setColorAt(i, h.color);
+        }
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+
+      bucket.mesh = inst;
+      bucket.attr = attr;
+      this.instancedGroup.add(inst);
+    }
+
+    // Allocate on-demand candidate-socket highlight overlays (count = 0 & hidden when idle -> 0 GPU draw calls)
+    const maxJacks = this.jacksList.length;
+    if (maxJacks > 0) {
+      const boreGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'hollow_bore').clone();
+      this.jackHlBoreAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxJacks), 1);
+      boreGeom.setAttribute('aIntensity', this.jackHlBoreAttr);
+      this.jackHlBoreMesh = new THREE.InstancedMesh(boreGeom, this.sharedJackHlBoreMat, maxJacks);
+      this.jackHlBoreMesh.name = 'inst_jack_hl_bore';
+      this.jackHlBoreMesh.frustumCulled = false;
+      this.jackHlBoreMesh.count = 0;
+      this.jackHlBoreMesh.visible = false;
+
+      const ledGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'bore_led').clone();
+      this.jackHlLedAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxJacks), 1);
+      ledGeom.setAttribute('aIntensity', this.jackHlLedAttr);
+      this.jackHlLedMesh = new THREE.InstancedMesh(ledGeom, this.sharedJackHlLedMat, maxJacks);
+      this.jackHlLedMesh.name = 'inst_jack_hl_led';
+      this.jackHlLedMesh.frustumCulled = false;
+      this.jackHlLedMesh.count = 0;
+      this.jackHlLedMesh.visible = false;
+
+      const haloGeom = this.sharedHaloQuadGeom.clone();
+      this.jackHlHaloAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxJacks), 1);
+      haloGeom.setAttribute('aLit', this.jackHlHaloAttr);
+      this.jackHlHaloMesh = new THREE.InstancedMesh(haloGeom, this.sharedInstancedLedHaloMat, maxJacks);
+      this.jackHlHaloMesh.name = 'inst_jack_hl_halo';
+      this.jackHlHaloMesh.frustumCulled = false;
+      this.jackHlHaloMesh.renderOrder = 18;
+      this.jackHlHaloMesh.count = 0;
+      this.jackHlHaloMesh.visible = false;
+
+      this.instancedGroup.add(this.jackHlBoreMesh, this.jackHlLedMesh, this.jackHlHaloMesh);
+    }
+
+    if (!this.instancedGroup.parent) {
+      this.stageRoot.add(this.instancedGroup);
+    }
+  }
+
+  /** Re-syncs stage-wide hardware InstancedMesh transforms after a rack or module moves. */
+  syncInstanceMatrices(): void {
+    if (!this.stageInstancing) return;
+    this.stageRoot.updateMatrixWorld(true);
+    this.invStageMatrix.copy(this.stageRoot.matrixWorld).invert();
+    for (const bucket of this.instanceBuckets.values()) {
+      const mesh = bucket.mesh;
+      if (!mesh) continue;
+      for (let i = 0; i < bucket.handles.length; i++) {
+        const h = bucket.handles[i]!;
+        if (h.localMatrix) {
+          this.tmpMatA.multiplyMatrices(h.anchor.matrixWorld, h.localMatrix);
+          this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+        } else {
+          this.tmpMatB.multiplyMatrices(this.invStageMatrix, h.anchor.matrixWorld);
+        }
+        mesh.setMatrixAt(i, this.tmpMatB);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+    if (this.activeJackHighlights.size > 0) {
+      this.flushJackHighlights();
+    }
+  }
+
+  beginJackHighlightBatch(): void {
+    this.jackHighlightBatchDepth++;
+  }
+
+  endJackHighlightBatch(): void {
+    if (this.jackHighlightBatchDepth > 0) this.jackHighlightBatchDepth--;
+    if (this.jackHighlightBatchDepth === 0 && this.jackHighlightDirty) {
+      this.flushJackHighlights();
+    }
+  }
+
+  flushJackHighlights(): void {
+    this.jackHighlightDirty = false;
+    if (!this.jackHlBoreMesh || !this.jackHlLedMesh || !this.jackHlHaloMesh) return;
+    const count = this.activeJackHighlights.size;
+    if (count === 0) {
+      this.jackHlBoreMesh.count = 0;
+      this.jackHlBoreMesh.visible = false;
+      this.jackHlLedMesh.count = 0;
+      this.jackHlLedMesh.visible = false;
+      this.jackHlHaloMesh.count = 0;
+      this.jackHlHaloMesh.visible = false;
+      return;
+    }
+    this.stageRoot.updateMatrixWorld(true);
+    this.invStageMatrix.copy(this.stageRoot.matrixWorld).invert();
+
+    let i = 0;
+    for (const entry of this.activeJackHighlights.values()) {
+      const snapped = entry.state === 'snapped';
+      const hex = snapped ? '#38E8DF' : entry.state === 'replace' ? '#FFA502' : '#2ED573';
+      this.tmpColor.set(hex);
+
+      // Bore highlight (+0.1mm Z over idle bore)
+      this.tmpMatC.makeTranslation(0, 0, 0.0001);
+      this.tmpMatA.multiplyMatrices(entry.anchor.matrixWorld, this.tmpMatC);
+      this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+      this.jackHlBoreMesh.setMatrixAt(i, this.tmpMatB);
+      this.jackHlBoreMesh.setColorAt(i, this.tmpColor);
+      this.jackHlBoreAttr!.setX(i, snapped ? 1.35 : 0.85);
+
+      // Internal SMD LED lens (+0.15mm Z over idle lens)
+      this.tmpMatC.makeTranslation(0, 0, 0.00015);
+      this.tmpMatA.multiplyMatrices(entry.anchor.matrixWorld, this.tmpMatC);
+      this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+      this.jackHlLedMesh.setMatrixAt(i, this.tmpMatB);
+      this.jackHlLedMesh.setColorAt(i, this.tmpColor);
+      this.jackHlLedAttr!.setX(i, snapped ? 3.2 : 2.2);
+
+      // Bore-mouth light spill halo
+      const s = (snapped ? 1.25 : 1.0) * (0.026 / 0.058);
+      this.tmpMatC.makeScale(s, s, 1);
+      this.tmpMatC.elements[14] = 0.0088;
+      this.tmpMatA.multiplyMatrices(entry.anchor.matrixWorld, this.tmpMatC);
+      this.tmpMatB.multiplyMatrices(this.invStageMatrix, this.tmpMatA);
+      this.jackHlHaloMesh.setMatrixAt(i, this.tmpMatB);
+      this.jackHlHaloMesh.setColorAt(i, this.tmpColor);
+      this.jackHlHaloAttr!.setX(i, snapped ? 1.0 : 0.72);
+
+      i++;
+    }
+
+    this.jackHlBoreMesh.count = count;
+    this.jackHlBoreMesh.visible = true;
+    this.jackHlBoreMesh.instanceMatrix.needsUpdate = true;
+    if (this.jackHlBoreMesh.instanceColor) this.jackHlBoreMesh.instanceColor.needsUpdate = true;
+    this.jackHlBoreAttr!.needsUpdate = true;
+
+    this.jackHlLedMesh.count = count;
+    this.jackHlLedMesh.visible = true;
+    this.jackHlLedMesh.instanceMatrix.needsUpdate = true;
+    if (this.jackHlLedMesh.instanceColor) this.jackHlLedMesh.instanceColor.needsUpdate = true;
+    this.jackHlLedAttr!.needsUpdate = true;
+
+    this.jackHlHaloMesh.count = count;
+    this.jackHlHaloMesh.visible = true;
+    this.jackHlHaloMesh.instanceMatrix.needsUpdate = true;
+    if (this.jackHlHaloMesh.instanceColor) this.jackHlHaloMesh.instanceColor.needsUpdate = true;
+    this.jackHlHaloAttr!.needsUpdate = true;
   }
 
   setSkinId(skinId: StageSkinId): void {
@@ -450,16 +993,27 @@ export class ModuleBuilder3D {
   }
 
   disposeBuiltObjects(): void {
-    const sharedMaterials = new Set([...Object.values(this.pbrMats), ...Object.values(this.previewMats)]);
+    const sharedMaterials = new Set([
+      ...Object.values(this.pbrMats),
+      ...Object.values(this.previewMats),
+      ...this.sharedOwnedMaterials
+    ]);
     const geometries = new Set<THREE.BufferGeometry>();
     const materials = new Set<THREE.Material>();
+    const instancedMeshes: THREE.InstancedMesh[] = [];
     this.stageRoot.traverse((object) => {
+      if (object instanceof THREE.InstancedMesh) {
+        instancedMeshes.push(object);
+      }
       if (!(object instanceof THREE.Mesh)) return;
-      if (!this.kit.isSharedGeometry(object.geometry)) geometries.add(object.geometry);
+      if (!this.kit.isSharedGeometry(object.geometry) && !this.sharedOwnedGeometries.has(object.geometry)) {
+        geometries.add(object.geometry);
+      }
       for (const mat of Array.isArray(object.material) ? object.material : [object.material]) {
         if (!sharedMaterials.has(mat)) materials.add(mat);
       }
     });
+    for (const im of instancedMeshes) im.dispose();
     for (const geometry of geometries) geometry.dispose();
     for (const material of materials) {
       if (material instanceof THREE.MeshBasicMaterial && material.map instanceof THREE.CanvasTexture) {
@@ -473,6 +1027,13 @@ export class ModuleBuilder3D {
   dispose(): void {
     this.disposeBuiltObjects();
     for (const material of Object.values(this.previewMats)) material.dispose();
+    for (const geometry of this.sharedOwnedGeometries) geometry.dispose();
+    for (const material of this.sharedOwnedMaterials) {
+      if (material instanceof THREE.MeshBasicMaterial && material.map instanceof THREE.CanvasTexture) {
+        material.map.dispose();
+      }
+      material.dispose();
+    }
   }
 
   private clearStage(): void {
@@ -500,6 +1061,19 @@ export class ModuleBuilder3D {
     this.seqNodes.length = 0;
     this.vuLadders.length = 0;
     this.moduleById.clear();
+    this.instanceBuckets.clear();
+    this.activeJackHighlights.clear();
+    this.jackHlBoreMesh = null;
+    this.jackHlBoreAttr = null;
+    this.jackHlLedMesh = null;
+    this.jackHlLedAttr = null;
+    this.jackHlHaloMesh = null;
+    this.jackHlHaloAttr = null;
+    this.jackHighlightBatchDepth = 0;
+    this.jackHighlightDirty = false;
+    while (this.instancedGroup.children.length > 0) {
+      this.instancedGroup.remove(this.instancedGroup.children[0]!);
+    }
     while (this.stageRoot.children.length > 0) {
       this.stageRoot.remove(this.stageRoot.children[0]!);
     }
@@ -550,7 +1124,7 @@ export class ModuleBuilder3D {
     scene: MxrScene,
     customManifests: ReadonlyMap<string, MxPluginManifest>
   ): void {
-    this.clearStage();
+    this.disposeBuiltObjects();
 
     const racksList: MxrRack[] =
       scene.racks && scene.racks.length > 0
@@ -630,20 +1204,17 @@ export class ModuleBuilder3D {
         this.stageRoot.add(modGroup);
       }
     }
+
+    this.finalizeHardwareInstances();
   }
 
   private addModuleGrabHeader(group: THREE.Group, mod: MxrModuleNode, panelW: number): void {
-    const grabBar = new THREE.Mesh(
-      new THREE.PlaneGeometry(Math.max(0.04, panelW * 0.88), 0.022),
-      new THREE.MeshBasicMaterial({
-        color: '#ffffff',
-        transparent: true,
-        opacity: 0.0,
-        depthWrite: false
-      })
-    );
+    const w = Math.max(0.04, panelW * 0.88);
+    const grabBar = new THREE.Mesh(this.sharedHitPlaneGeom, this.sharedHitProxyMat);
+    grabBar.layers.set(HIT_PROXY_LAYER);
+    grabBar.scale.set(w, 0.022, 1);
     grabBar.position.set(0, this.rowHeightM * 0.5 - 0.014, 0.0086);
-    grabBar.userData = { moduleGrabId: mod.id };
+    grabBar.userData = { moduleGrabId: mod.id, hudHalfSize: [w * 0.52, 0.014] };
     group.add(grabBar);
     this.movableModules.set(mod.id, {
       nodeId: mod.id,
@@ -664,6 +1235,7 @@ export class ModuleBuilder3D {
     group.name = `module_${mod.id}`;
     const darkInk = mod.panelFinish === 'satin_silver';
     const panelMat = darkInk ? this.mats.satinSilverPanel : this.mats.matteBlackPanel;
+    const isPreview = this.activeSkinId === 'neon_preview';
 
     const layout = computeModulePanelLayout(desc, panelW);
 
@@ -692,19 +1264,39 @@ export class ModuleBuilder3D {
       [-panelW * 0.5 + 0.009, -this.rowHeightM * 0.5 + 0.009],
       [panelW * 0.5 - 0.009, -this.rowHeightM * 0.5 + 0.009]
     ];
-    for (const [sx, sy] of corners) {
-      const screw = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'm3_screw', this.mats.stainlessMachined);
-      screw.position.set(sx, sy, 0.0041);
-      group.add(screw);
+    if (this.stageInstancing) {
+      const screwGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'm3_screw');
+      for (const [sx, sy] of corners) {
+        this.addInstancedPart('m3_screw', screwGeom, this.mats.stainlessMachined, group, {
+          localMatrix: new THREE.Matrix4().makeTranslation(sx, sy, 0.0041)
+        });
+      }
+    } else {
+      for (const [sx, sy] of corners) {
+        const screw = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'm3_screw', this.mats.stainlessMachined);
+        screw.position.set(sx, sy, 0.0041);
+        group.add(screw);
+      }
     }
 
-    const titleMesh = createOperationalLabelMesh(mod.title ?? desc.title, darkInk, Math.min(0.14, panelW * 0.78), 0.015, this.activeSkinId === 'neon_preview', true);
-    titleMesh.position.set(0, this.rowHeightM * 0.5 - 0.013, 0.0052);
-    group.add(titleMesh);
+    const silkscreen: ModuleSilkscreenCollector = {
+      labels: [
+        {
+          text: mod.title ?? desc.title,
+          x: 0,
+          y: this.rowHeightM * 0.5 - 0.013,
+          widthM: Math.min(0.14, panelW * 0.78),
+          heightM: 0.015,
+          isTitle: true
+        }
+      ],
+      ticks: []
+    };
     this.addModuleGrabHeader(group, mod, panelW);
 
     if (mod.typeId === 'MatrixSeq16x4') {
-      this.populateMatrixSeq16x4(group, mod, nodeIndex, desc, darkInk);
+      this.populateMatrixSeq16x4(group, mod, nodeIndex, desc, darkInk, silkscreen);
+      group.add(createModuleSilkscreenMesh(mod.id, panelW, this.rowHeightM, darkInk, isPreview, silkscreen));
       return group;
     }
 
@@ -736,7 +1328,8 @@ export class ModuleBuilder3D {
                   ? '-∞ dB'
                   : `${(20 * Math.log10(n)).toFixed(1)} dB`
           : p.formatValue,
-        isBipolar
+        isBipolar,
+        silkscreen
       );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -776,7 +1369,8 @@ export class ModuleBuilder3D {
               p.formatValue,
               0.0042,
               Boolean(p.bipolar),
-              p.defaultNorm
+              p.defaultNorm,
+              silkscreen
             )
           : this.mountLedButton(
               group,
@@ -794,7 +1388,8 @@ export class ModuleBuilder3D {
               p.stateLabels,
               el.scale,
               0.0042,
-              Boolean(p.invertLed)
+              Boolean(p.invertLed),
+              silkscreen
             );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -803,12 +1398,15 @@ export class ModuleBuilder3D {
 
     if (mod.typeId === 'MatrixMixer') {
       const labelX = layout.elements.find((element) => element.id === 'cross_tilt')!.x;
-      const ioLabel = createOperationalLabelMesh('IN ↑  OUT ↓', darkInk, 0.068, 0.013, this.activeSkinId === 'neon_preview');
-      ioLabel.position.set(labelX, -0.090, 0.0048);
-      group.add(ioLabel);
+      silkscreen.labels.push({
+        text: 'IN ↑  OUT ↓',
+        x: labelX,
+        y: -0.090,
+        widthM: 0.068,
+        heightM: 0.013
+      });
     }
 
-    // Center VU ladder in dedicated gap between left/right dial columns on StereoDelayReverb
     if (mod.typeId === 'OneshotSampler') {
       const sampleTag = mod.sampleSource
         ? (() => {
@@ -827,7 +1425,7 @@ export class ModuleBuilder3D {
         darkInk,
         pillW,
         pillH,
-        this.activeSkinId === 'neon_preview',
+        isPreview,
         true
       );
       pill.position.set(0, this.rowHeightM * 0.5 - 0.030, 0.0062);
@@ -841,6 +1439,7 @@ export class ModuleBuilder3D {
       this.mountVuLadder(group, 0.0, 0.038, 0.0044, 0.42);
     }
 
+    group.add(createModuleSilkscreenMesh(mod.id, panelW, this.rowHeightM, darkInk, isPreview, silkscreen));
     return group;
   }
 
@@ -849,7 +1448,8 @@ export class ModuleBuilder3D {
     mod: MxrModuleNode,
     nodeIndex: number,
     desc: ModuleDescriptor,
-    darkInk: boolean
+    darkInk: boolean,
+    silkscreen: ModuleSilkscreenCollector
   ): void {
     this.seqNodes.push({ nodeId: mod.id, nodeIndex, lastActiveStep: -2 });
 
@@ -858,9 +1458,13 @@ export class ModuleBuilder3D {
       : mod.seqParallelSyncId
         ? 'PARALLEL SYNC'
         : '16X4 MATRIX';
-    const chainLbl = createOperationalLabelMesh(chainTag, darkInk, 0.088, 0.012, this.activeSkinId === 'neon_preview');
-    chainLbl.position.set(0.104, 0.098, 0.0052);
-    group.add(chainLbl);
+    silkscreen.labels.push({
+      text: chainTag,
+      x: 0.104,
+      y: 0.098,
+      widthM: 0.088,
+      heightM: 0.012
+    });
 
     const dialXs = [-0.118, -0.056, 0.006, 0.068];
     const dialIds = ['swing', 'gate_len', 'transpose', 'accent'];
@@ -884,7 +1488,8 @@ export class ModuleBuilder3D {
         p.formatValue,
         0.0042,
         Boolean(p.bipolar),
-        p.defaultNorm
+        p.defaultNorm,
+        silkscreen
       );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -911,7 +1516,9 @@ export class ModuleBuilder3D {
         mod.accentColor,
         p.stateLabels,
         0.78,
-        0.0042
+        0.0042,
+        false,
+        silkscreen
       );
       this.controls.push(ctrl);
       this.controlHitMeshes.push(ctrl.hitMesh);
@@ -927,49 +1534,103 @@ export class ModuleBuilder3D {
     const rowYs = [0.024, 0.003, -0.018, -0.039];
     const padsForNode: InteractiveStepPad3D[] = [];
 
+    const wellGeom = this.kit.getGeometry('07_led_chiclet_bezel.glb', 'bezel_well');
+    const localWells = this.stageInstancing
+      ? null
+      : new THREE.InstancedMesh(wellGeom, this.mats.recessedWell, 64);
+    if (localWells) {
+      localWells.name = `seq_wells_${mod.id}`;
+      group.add(localWells);
+    }
+
+    const capGeom = this.kit.getGeometry('07_led_chiclet_bezel.glb', 'frosted_cap').clone();
+    const litArray = new Float32Array(64);
+    const litAttr = new THREE.InstancedBufferAttribute(litArray, 1);
+    capGeom.setAttribute('aLit', litAttr);
+    const capInstanced = new THREE.InstancedMesh(capGeom, this.sharedInstancedLedCapMat, 64);
+    capInstanced.name = `seq_caps_${mod.id}`;
+    group.add(capInstanced);
+
+    const padPos = new THREE.Vector3();
+    const padQuat = new THREE.Quaternion();
+    const padScale = new THREE.Vector3(0.72, 0.72, 0.80);
+    const padMat = new THREE.Matrix4();
+
+    let padIdx = 0;
     for (let r = 0; r < 4; r++) {
       const rowColor = rowColors[r]!;
       const ry = rowYs[r]!;
       for (let s = 0; s < 16; s++) {
+        const idx = padIdx++;
         const sx = -0.135 + s * 0.018;
-        const padGroup = new THREE.Group();
-        padGroup.position.set(sx, ry, 0.0042);
-        padGroup.scale.set(0.72, 0.72, 0.80);
-
         const initState = mod.seqCells?.[r]?.[s] ?? 0;
-        const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
-        const capMat = createLedCapMaterial(rowColor, initState >= 2 ? 1.0 : initState === 1 ? 0.65 : 0.0);
-        const cap = this.kit.createMesh('07_led_chiclet_bezel.glb', 'frosted_cap', capMat);
-        cap.userData = { seqPadKey: `${mod.id}:${r}:${s}` };
+        const initLit = initState >= 2 ? 1.0 : initState === 1 ? 0.65 : 0.0;
 
-        padGroup.add(well, cap);
-        group.add(padGroup);
+        padPos.set(sx, ry, 0.0042);
+        padMat.compose(padPos, padQuat, padScale);
+        if (this.stageInstancing) {
+          this.addInstancedPart('led_well', wellGeom, this.mats.recessedWell, group, {
+            localMatrix: padMat.clone()
+          });
+        } else {
+          localWells!.setMatrixAt(idx, padMat);
+        }
 
-        let curState = initState;
+        const capZ = 0.0042 + (initState > 0 ? -0.001 * 0.80 : 0.0);
+        padPos.set(sx, ry, capZ);
+        padMat.compose(padPos, padQuat, padScale);
+        capInstanced.setMatrixAt(idx, padMat);
+        this.tmpColor.set(rowColor);
+        capInstanced.setColorAt(idx, this.tmpColor);
+        litAttr.setX(idx, initLit);
+
+        // Zero-draw-call anchor for FocusAndValueHUD3D & bare-hand fingertip poke
+        const anchor = new THREE.Object3D();
+        anchor.position.set(sx, ry, 0.0042);
+        anchor.userData = { seqPadKey: `${mod.id}:${r}:${s}`, hudHalfSize: [0.009, 0.009] };
+        group.add(anchor);
+
+        let lastPressed = initState > 0;
         const pad: InteractiveStepPad3D = {
           nodeId: mod.id,
           nodeIndex,
           row: r,
           step: s,
-          state: curState,
+          state: initState,
           rowColor,
-          hitMesh: cap,
+          hitMesh: anchor,
           setState: (nextState: number, isPlayhead = false) => {
-            curState = nextState;
             pad.state = nextState;
             const col = nextState === 0 && isPlayhead ? '#F8FAFC' : rowColor;
             const lit = isPlayhead ? 1.0 : nextState >= 2 ? 1.0 : nextState === 1 ? 0.62 : 0.0;
-            capMat.uniforms.uColor!.value.set(col);
-            capMat.uniforms.uLit!.value = lit;
-            cap.position.z = nextState > 0 ? -0.001 : 0.0;
+            this.tmpColor.set(col);
+            capInstanced.setColorAt(idx, this.tmpColor);
+            if (capInstanced.instanceColor) capInstanced.instanceColor.needsUpdate = true;
+            litAttr.setX(idx, lit);
+            litAttr.needsUpdate = true;
+
+            const pressed = nextState > 0;
+            if (pressed !== lastPressed) {
+              lastPressed = pressed;
+              padPos.set(sx, ry, 0.0042 + (pressed ? -0.001 * 0.80 : 0.0));
+              padMat.compose(padPos, padQuat, padScale);
+              capInstanced.setMatrixAt(idx, padMat);
+              capInstanced.instanceMatrix.needsUpdate = true;
+            }
           }
         };
         this.stepPads.push(pad);
-        this.stepPadHitMeshes.push(pad.hitMesh);
         this.stepPadsByKey.set(`${mod.id}:${r}:${s}`, pad);
         padsForNode.push(pad);
       }
     }
+
+    if (localWells) localWells.instanceMatrix.needsUpdate = true;
+    capInstanced.instanceMatrix.needsUpdate = true;
+    if (capInstanced.instanceColor) capInstanced.instanceColor.needsUpdate = true;
+    litAttr.needsUpdate = true;
+    capInstanced.userData = { seqNodeId: mod.id, seqPads: padsForNode };
+    this.stepPadHitMeshes.push(capInstanced);
     this.stepPadsByNode.set(mod.id, padsForNode);
 
     desc.ports.forEach((pt, pi) => {
@@ -1031,24 +1692,27 @@ export class ModuleBuilder3D {
     vuGroup.position.set(x, y, z);
     vuGroup.scale.set(scale, scale, scale);
     vuGroup.add(this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_bezel', this.mats.recessedWell));
-    const segsL: THREE.MeshBasicMaterial[] = [];
-    const segsR: THREE.MeshBasicMaterial[] = [];
+
+    const segGeom = this.kit.getGeometry('08_vu_bezel_12seg.glb', 'vu_seg');
+    const segInst = new THREE.InstancedMesh(segGeom, this.sharedBasicWhiteUnmapped, 24);
+    segInst.name = 'vu_ladder_instanced';
+    const mat = new THREE.Matrix4();
     for (let s = 0; s < 12; s++) {
       const sy = -0.05 + s * 0.0091;
-      const mL = new THREE.MeshBasicMaterial({ color: '#171b22' });
-      const mR = new THREE.MeshBasicMaterial({ color: '#171b22' });
-      const meshL = this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_seg', mL);
-      meshL.position.set(-0.0095, sy, 0.003);
-      const meshR = this.kit.createMesh('08_vu_bezel_12seg.glb', 'vu_seg', mR);
-      meshR.position.set(0.0095, sy, 0.003);
-      vuGroup.add(meshL, meshR);
-      segsL.push(mL);
-      segsR.push(mR);
+      mat.makeTranslation(-0.0095, sy, 0.003);
+      segInst.setMatrixAt(s, mat);
+      segInst.setColorAt(s, VU_COLOR_OFF);
+      mat.makeTranslation(0.0095, sy, 0.003);
+      segInst.setMatrixAt(12 + s, mat);
+      segInst.setColorAt(12 + s, VU_COLOR_OFF);
     }
+    segInst.instanceMatrix.needsUpdate = true;
+    if (segInst.instanceColor) segInst.instanceColor.needsUpdate = true;
+    vuGroup.add(segInst);
     parent.add(vuGroup);
+
     this.vuLadders.push({
-      segmentsL: segsL,
-      segmentsR: segsR,
+      instanced: segInst,
       lastLitL: -1,
       lastLitR: -1,
       lastPeakL: -1,
@@ -1069,60 +1733,59 @@ export class ModuleBuilder3D {
   ): void {
     const jackGroup = new THREE.Group();
     jackGroup.position.set(x, y, z);
-    const nut = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hex_nut', this.mats.stainlessMachined);
-    const collar = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'collar', this.mats.stainlessMachined);
-
-    // Per-socket inner tunnel wall material: dark machined sleeve when idle, illuminated by internal LED when active!
-    const boreWallMat = new THREE.MeshStandardMaterial({
-      color: '#1A202B',
-      emissive: '#000000',
-      emissiveIntensity: 0.0,
-      metalness: 0.68,
-      roughness: 0.38,
-      vertexColors: true
-    });
-    const bore = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hollow_bore', boreWallMat);
-
-    // Deep internal SMD LED lens at bottom of socket hole (pitch dark #020305 when off, glowing core when candidate!)
-    const boreLedMat = new THREE.MeshStandardMaterial({
-      color: '#020305',
-      emissive: '#000000',
-      emissiveIntensity: 0.0,
-      roughness: 0.25,
-      metalness: 0.1
-    });
-    const boreLed = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'bore_led', boreLedMat);
-
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: direction === 'output' ? STUDIO_PALETTE_5[1].hex : STUDIO_PALETTE_5[0].hex
-    });
-    const ringMesh = new THREE.Mesh(makeFlatArcGeometry(0.0102, 0.0120, 0, Math.PI * 2, 18), ringMat);
-    ringMesh.position.z = 0.0006;
-
-    // Subtle bore-mouth light spill emerging out of the 3.5mm hole when internal LED turns on
-    const glowMat = createLedHaloMaterial('#2ED573', 0.0);
-    const glowHalo = new THREE.Mesh(new THREE.PlaneGeometry(0.026, 0.026), glowMat);
-    glowHalo.position.z = 0.0088;
-    glowHalo.visible = false;
-    glowHalo.renderOrder = 18;
-
-    // Full 26mm invisible raycast pad covering center bore + collar + nut (colorWrite: false so hole stays 100% crisp)
-    const hitDiskMat = new THREE.MeshBasicMaterial({
-      colorWrite: false,
-      depthWrite: false,
-      side: THREE.DoubleSide
-    });
-    const hitDisk = new THREE.Mesh(new THREE.PlaneGeometry(0.026, 0.026), hitDiskMat);
-    hitDisk.position.z = 0.0096;
-
     const jackKey = `${nodeId}.${portId}`;
-    nut.userData = { jackKey };
-    collar.userData = { jackKey };
-    bore.userData = { jackKey };
-    boreLed.userData = { jackKey };
-    hitDisk.userData = { jackKey };
+    const ringHex = direction === 'output' ? STUDIO_PALETTE_5[1].hex : STUDIO_PALETTE_5[0].hex;
 
-    jackGroup.add(nut, collar, bore, boreLed, ringMesh, glowHalo, hitDisk);
+    const hitDisk = new THREE.Mesh(this.sharedHitPlaneGeom, this.sharedHitProxyMat);
+    hitDisk.layers.set(HIT_PROXY_LAYER);
+    hitDisk.scale.set(0.026, 0.026, 1);
+    hitDisk.position.z = 0.0096;
+    hitDisk.userData = { jackKey, hudHalfSize: [0.013, 0.013] };
+    jackGroup.add(hitDisk);
+
+    let setCandidateHighlight: (state: JackCandidateGlowState) => void;
+
+    if (this.stageInstancing) {
+      const nutGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'hex_nut');
+      const collarGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'collar');
+      const boreGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'hollow_bore');
+      const ledGeom = this.kit.getGeometry('09_jack_hex_thonkiconn.glb', 'bore_led');
+
+      this.addInstancedPart('jack_nut', nutGeom, this.mats.stainlessMachined, jackGroup);
+      this.addInstancedPart('jack_collar', collarGeom, this.mats.stainlessMachined, jackGroup);
+      this.addInstancedPart('jack_bore', boreGeom, this.sharedJackBoreIdleMat, jackGroup);
+      this.addInstancedPart('jack_led', ledGeom, this.sharedJackLedIdleMat, jackGroup);
+      this.addInstancedPart('jack_ring', this.sharedJackRingGeom, this.sharedBasicWhiteToneMapped, jackGroup, {
+        localMatrix: new THREE.Matrix4().makeTranslation(0, 0, 0.0006),
+        colorHex: ringHex
+      });
+
+      let currentHl: JackCandidateGlowState = 'off';
+      setCandidateHighlight = (state: JackCandidateGlowState) => {
+        if (state === currentHl) return;
+        currentHl = state;
+        if (state === 'off') {
+          this.activeJackHighlights.delete(jackKey);
+        } else {
+          this.activeJackHighlights.set(jackKey, { anchor: jackGroup, state });
+        }
+        if (this.jackHighlightBatchDepth > 0) {
+          this.jackHighlightDirty = true;
+        } else {
+          this.flushJackHighlights();
+        }
+      };
+    } else {
+      const nut = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hex_nut', this.mats.stainlessMachined);
+      const collar = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'collar', this.mats.stainlessMachined);
+      const bore = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'hollow_bore', this.sharedJackBoreIdleMat);
+      const boreLed = this.kit.createMesh('09_jack_hex_thonkiconn.glb', 'bore_led', this.sharedJackLedIdleMat);
+      const ringMat = new THREE.MeshBasicMaterial({ color: ringHex });
+      const ringMesh = new THREE.Mesh(this.sharedJackRingGeom, ringMat);
+      ringMesh.position.z = 0.0006;
+      jackGroup.add(nut, collar, bore, boreLed, ringMesh);
+      setCandidateHighlight = () => {};
+    }
 
     const dirIdx = desc.ports
       .filter((xpt) => xpt.direction === direction)
@@ -1140,31 +1803,7 @@ export class ModuleBuilder3D {
         posOut.set(0, 0, 0.0032).applyMatrix4(jackGroup.matrixWorld);
         normOut.set(0, 0, 1).transformDirection(jackGroup.matrixWorld).normalize();
       },
-      setCandidateHighlight: (state: JackCandidateGlowState) => {
-        if (state === 'off') {
-          boreLedMat.color.set('#020305');
-          boreLedMat.emissive.set('#000000');
-          boreLedMat.emissiveIntensity = 0.0;
-          boreWallMat.emissive.set('#000000');
-          boreWallMat.emissiveIntensity = 0.0;
-          glowHalo.visible = false;
-          glowMat.uniforms.uLit!.value = 0.0;
-          glowHalo.scale.set(1, 1, 1);
-          return;
-        }
-        const hex = state === 'snapped' ? '#38E8DF' : state === 'replace' ? '#FFA502' : '#2ED573';
-        const intensity = state === 'snapped' ? 3.2 : 2.2;
-        boreLedMat.color.set('#FFFFFF');
-        boreLedMat.emissive.set(hex);
-        boreLedMat.emissiveIntensity = intensity;
-        // Inner bore metal cylinder reflects the internal LED light upward out of the hole!
-        boreWallMat.emissive.set(hex);
-        boreWallMat.emissiveIntensity = state === 'snapped' ? 1.35 : 0.85;
-        glowHalo.visible = true;
-        glowMat.uniforms.uColor!.value.set(hex);
-        glowMat.uniforms.uLit!.value = state === 'snapped' ? 1.0 : 0.72;
-        glowHalo.scale.set(state === 'snapped' ? 1.25 : 1.0, state === 'snapped' ? 1.25 : 1.0, 1.0);
-      }
+      setCandidateHighlight
     };
     this.jackMap.set(jackKey, binding);
     this.jacksList.push(binding);
@@ -1189,17 +1828,180 @@ export class ModuleBuilder3D {
     formatValue?: (norm: number) => string,
     zOffset = 0.0042,
     bipolar = false,
-    defaultNorm = initial
+    defaultNorm = initial,
+    silkscreen: ModuleSilkscreenCollector | null = null
   ): InteractiveControl3D {
     const kitName = primary ? '04_dial_scalloped_10flute.glb' : '05_knob_knurled_pot.glb';
+    const sizeKey = primary ? 'p' : 's';
     const root = new THREE.Group();
     root.position.set(x, y, zOffset);
     root.scale.set(scale, scale, scale);
 
     const isPreview = this.activeSkinId === 'neon_preview';
     const isPastel = this.activeSkinId === 'pastel_ceramic';
-    const shaft = this.kit.createMesh(kitName, 'pot_shaft', this.mats.darkShaft);
     const spinGroup = new THREE.Group();
+    const rBase = primary ? 0.0255 : 0.0195;
+    const rOut = rBase + 0.0028;
+    const controlKey = `${nodeId}.${paramId}`;
+
+    if (silkscreen) {
+      silkscreen.labels.push({
+        text: label,
+        x,
+        y: y + (primary ? -0.032 : -0.026) * scale,
+        widthM: 0.052 * scale,
+        heightM: 0.013 * scale
+      });
+    } else {
+      const lbl = createOperationalLabelMesh(label, darkInk, 0.052, 0.013, isPreview);
+      lbl.position.set(0, primary ? -0.032 : -0.026, 0.0010);
+      root.add(lbl);
+    }
+
+    if (this.stageInstancing) {
+      const shaftGeom = this.kit.getGeometry(kitName, 'pot_shaft');
+      this.addInstancedPart(`dial_${sizeKey}_shaft`, shaftGeom, this.mats.darkShaft, root);
+
+      const basicWhiteMat = isPreview ? this.sharedBasicWhiteUnmapped : this.sharedBasicWhiteToneMapped;
+      const spinHandles: InstanceHandle[] = [];
+      let ptrHandle: InstanceHandle;
+      let neonSkirtHandle: InstanceHandle | null = null;
+      let hitBodyGeom: THREE.BufferGeometry;
+
+      if (isPreview) {
+        const bodyGeom = this.kit.getGeometry(kitName, 'neon_body');
+        const capGeom = this.kit.getGeometry(kitName, 'neon_cap');
+        const ptrGeom = this.kit.getGeometry(kitName, 'neon_pointer');
+        const skirtGeom = this.kit.getGeometry(kitName, 'neon_skirt');
+        hitBodyGeom = bodyGeom;
+
+        spinHandles.push(
+          this.addInstancedPart(`dial_${sizeKey}_neon_body`, bodyGeom, this.mats.knurledBody, spinGroup),
+          this.addInstancedPart(`dial_${sizeKey}_neon_cap`, capGeom, this.sharedDialCapPreviewMat, spinGroup)
+        );
+        ptrHandle = this.addInstancedPart(`dial_${sizeKey}_neon_ptr`, ptrGeom, basicWhiteMat, spinGroup, {
+          colorHex
+        });
+        spinHandles.push(ptrHandle);
+
+        neonSkirtHandle = this.addInstancedPart(`dial_${sizeKey}_neon_skirt`, skirtGeom, this.sharedNeonSkirtMat, root, {
+          colorHex
+        });
+        const aoSize = primary ? 0.068 : 0.054;
+        const aoMat = new THREE.Matrix4().makeScale(aoSize, aoSize, 1);
+        aoMat.elements[14] = 0.0004;
+        this.addInstancedPart('dial_contact_ao', this.sharedAoQuadGeom, this.sharedContactAoMat, root, {
+          localMatrix: aoMat
+        });
+      } else if (isPastel) {
+        const bodyGeom = this.kit.getGeometry(kitName, 'pastel_body');
+        const ptrGeom = this.kit.getGeometry(kitName, 'pastel_pointer');
+        const skirtGeom = this.kit.getGeometry(kitName, 'pastel_skirt');
+        hitBodyGeom = bodyGeom;
+
+        spinHandles.push(
+          this.addInstancedPart(`dial_${sizeKey}_pastel_body`, bodyGeom, this.mats.knurledBody, spinGroup)
+        );
+        ptrHandle = this.addInstancedPart(`dial_${sizeKey}_pastel_ptr`, ptrGeom, basicWhiteMat, spinGroup, {
+          colorHex
+        });
+        spinHandles.push(ptrHandle);
+        this.addInstancedPart(`dial_${sizeKey}_pastel_skirt`, skirtGeom, this.mats.stainlessMachined, root);
+      } else {
+        const bodyGeom = this.kit.getGeometry(kitName, primary ? 'dial_body' : 'knob_body');
+        const rimGeom = this.kit.getGeometry(kitName, 'chamfer_rim');
+        const capGeom = this.kit.getGeometry(kitName, primary ? 'dial_cap' : 'knob_cap');
+        const ptrGeom = this.kit.getGeometry(kitName, 'pointer');
+        const aoGeom = this.kit.getGeometry(kitName, 'ao_skirt');
+        hitBodyGeom = bodyGeom;
+
+        spinHandles.push(
+          this.addInstancedPart(`dial_${sizeKey}_body`, bodyGeom, this.mats.knurledBody, spinGroup),
+          this.addInstancedPart(`dial_${sizeKey}_rim`, rimGeom, this.mats.stainlessMachined, spinGroup),
+          this.addInstancedPart(`dial_${sizeKey}_cap`, capGeom, this.sharedDialCapPbrMat, spinGroup)
+        );
+        ptrHandle = this.addInstancedPart(`dial_${sizeKey}_ptr`, ptrGeom, basicWhiteMat, spinGroup, {
+          colorHex
+        });
+        spinHandles.push(ptrHandle);
+        this.addInstancedPart(`dial_${sizeKey}_ao`, aoGeom, this.mats.recessedWell, root);
+      }
+
+      const arcLocal = new THREE.Matrix4().makeScale(rOut, rOut, 1);
+      arcLocal.elements[14] = 0.0008;
+      const rInNorm = rBase / rOut;
+      const arcHandle = this.addInstancedPart(
+        isPreview ? 'dial_arc_raw' : 'dial_arc_tone',
+        this.sharedUnitQuadGeom,
+        isPreview ? this.sharedInstancedDialArcMatRaw : this.sharedInstancedDialArcMatTone,
+        root,
+        {
+          localMatrix: arcLocal,
+          colorHex,
+          attrKind: 'arc',
+          arc: [rInNorm, 1.0, Math.PI * 0.5, Math.PI * 1.25]
+        }
+      );
+
+      // Single Layer-2 raycast & near-touch hit proxy (0 GPU draw calls!)
+      const hitProxy = new THREE.Mesh(hitBodyGeom, this.sharedHitProxyMat);
+      hitProxy.layers.set(HIT_PROXY_LAYER);
+      hitProxy.userData = { controlKey, hudHalfSize: [rOut * scale * 1.05, rOut * scale * 1.05] };
+      spinGroup.add(hitProxy);
+      root.add(spinGroup);
+      parent.add(root);
+
+      const updateVisual = (norm: number) => {
+        const start = Math.PI * 1.25;
+        const cur = start - norm * Math.PI * 1.5;
+        spinGroup.rotation.z = -(norm - 0.5) * Math.PI * 1.5;
+        for (let i = 0; i < spinHandles.length; i++) {
+          this.syncHandleMatrix(spinHandles[i]!);
+        }
+        if (bipolar) {
+          const top = Math.PI * 0.5;
+          if (Math.abs(norm - 0.5) < 0.008) {
+            this.updateHandleArc(arcHandle, rInNorm, 1.0, top - 0.045, top + 0.045);
+          } else {
+            this.updateHandleArc(arcHandle, rInNorm, 1.0, Math.min(cur, top), Math.max(cur, top));
+          }
+        } else {
+          this.updateHandleArc(arcHandle, rInNorm, 1.0, cur, start);
+        }
+      };
+      updateVisual(initial);
+
+      return {
+        nodeId,
+        nodeIndex,
+        paramId,
+        paramIndex,
+        label,
+        kind: 'dial',
+        steps: 0,
+        bipolar,
+        value: initial,
+        defaultValue: bipolar ? 0.5 : defaultNorm,
+        color: colorHex,
+        hitMesh: hitProxy,
+        xr: {
+          frame: root,
+          glowAnchor: root,
+          hitMeshes: [hitProxy],
+          glowSize: [2 * (rBase + 0.007), 2 * (rBase + 0.007)]
+        },
+        ...(formatValue ? { formatValue } : {}),
+        updateVisual,
+        setColor: (hex: string) => {
+          this.updateHandleColor(ptrHandle, hex);
+          this.updateHandleColor(arcHandle, hex);
+          if (neonSkirtHandle) this.updateHandleColor(neonSkirtHandle, hex);
+        }
+      };
+    }
+
+    // Non-instanced fallback path (used by PalettePreview3D reparentable isolated cards)
+    const shaft = this.kit.createMesh(kitName, 'pot_shaft', this.mats.darkShaft);
     const ptrMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
     let hitMesh: THREE.Mesh;
     let xrHitMeshes: THREE.Mesh[];
@@ -1208,12 +2010,7 @@ export class ModuleBuilder3D {
 
     if (isPreview) {
       const body = this.kit.createMesh(kitName, 'neon_body', this.mats.knurledBody);
-      const capMat = createPreviewSolidMaterial({
-        baseColor: [0.11, 0.125, 0.16],
-        metalness: 0.55,
-        roughness: 0.36
-      });
-      const cap = this.kit.createMesh(kitName, 'neon_cap', capMat);
+      const cap = this.kit.createMesh(kitName, 'neon_cap', this.sharedDialCapPreviewMat);
       const ptr = this.kit.createMesh(kitName, 'neon_pointer', ptrMat);
       skirtColorMat = createPreviewSolidMaterial({
         baseColor: colorHex,
@@ -1223,14 +2020,13 @@ export class ModuleBuilder3D {
         neonGlow: 0.22
       });
       ao = this.kit.createMesh(kitName, 'neon_skirt', skirtColorMat);
-      const aoShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(primary ? 0.068 : 0.054, primary ? 0.068 : 0.054),
-        createPreviewSolidMaterial({ baseColor: [0, 0, 0], metalness: 0, roughness: 1, contactAO: true })
-      );
+      const aoShadow = new THREE.Mesh(this.sharedAoQuadGeom, this.sharedContactAoMat);
+      const aoSize = primary ? 0.068 : 0.054;
+      aoShadow.scale.set(aoSize, aoSize, 1);
       aoShadow.position.z = 0.0004;
       root.add(aoShadow);
-      body.userData = { controlKey: `${nodeId}.${paramId}` };
-      cap.userData = { controlKey: `${nodeId}.${paramId}` };
+      body.userData = { controlKey };
+      cap.userData = { controlKey };
       spinGroup.add(body, cap, ptr);
       hitMesh = body;
       xrHitMeshes = [body, cap];
@@ -1238,45 +2034,34 @@ export class ModuleBuilder3D {
       const body = this.kit.createMesh(kitName, 'pastel_body', this.mats.knurledBody);
       const ptr = this.kit.createMesh(kitName, 'pastel_pointer', ptrMat);
       ao = this.kit.createMesh(kitName, 'pastel_skirt', this.mats.stainlessMachined);
-      body.userData = { controlKey: `${nodeId}.${paramId}` };
+      body.userData = { controlKey };
       spinGroup.add(body, ptr);
       hitMesh = body;
       xrHitMeshes = [body];
     } else {
       const body = this.kit.createMesh(kitName, primary ? 'dial_body' : 'knob_body', this.mats.knurledBody);
       const rim = this.kit.createMesh(kitName, 'chamfer_rim', this.mats.stainlessMachined);
-      const capMat = new THREE.MeshStandardMaterial({
-        color: '#232833',
-        roughness: 0.42,
-        metalness: 0.25,
-        vertexColors: true
-      });
-      const cap = this.kit.createMesh(kitName, primary ? 'dial_cap' : 'knob_cap', capMat);
+      const cap = this.kit.createMesh(kitName, primary ? 'dial_cap' : 'knob_cap', this.sharedDialCapPbrMat);
       const ptr = this.kit.createMesh(kitName, 'pointer', ptrMat);
       ao = this.kit.createMesh(kitName, 'ao_skirt', this.mats.recessedWell);
-      body.userData = { controlKey: `${nodeId}.${paramId}` };
-      cap.userData = { controlKey: `${nodeId}.${paramId}` };
-      rim.userData = { controlKey: `${nodeId}.${paramId}` };
+      body.userData = { controlKey };
+      cap.userData = { controlKey };
+      rim.userData = { controlKey };
       spinGroup.add(body, rim, cap, ptr);
       hitMesh = cap;
       xrHitMeshes = [body, rim, cap];
     }
 
     const arcMat = new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide, toneMapped: !isPreview });
-    const rBase = primary ? 0.0255 : 0.0195;
     const arcMesh = new THREE.Mesh(
-      makeFlatArcGeometry(rBase, rBase + 0.0028, Math.PI * 0.5, Math.PI * 1.25, 20),
+      makeFlatArcGeometry(rBase, rOut, Math.PI * 0.5, Math.PI * 1.25, 20),
       arcMat
     );
     arcMesh.position.z = 0.0008;
 
-    const lbl = createOperationalLabelMesh(label, darkInk, 0.052, 0.013, isPreview);
-    lbl.position.set(0, primary ? -0.032 : -0.026, 0.0010);
-
-    root.add(ao, shaft, spinGroup, arcMesh, lbl);
+    root.add(ao, shaft, spinGroup, arcMesh);
     parent.add(root);
 
-    let currentColor = colorHex;
     const updateVisual = (norm: number) => {
       const start = Math.PI * 1.25;
       const cur = start - norm * Math.PI * 1.5;
@@ -1284,14 +2069,12 @@ export class ModuleBuilder3D {
       if (bipolar) {
         const top = Math.PI * 0.5;
         if (Math.abs(norm - 0.5) < 0.008) {
-          updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rBase + 0.0028, top - 0.045, top + 0.045, 20);
+          updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rOut, top - 0.045, top + 0.045, 20);
         } else {
-          const a0 = Math.min(cur, top);
-          const a1 = Math.max(cur, top);
-          updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rBase + 0.0028, a0, a1, 20);
+          updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rOut, Math.min(cur, top), Math.max(cur, top), 20);
         }
       } else {
-        updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rBase + 0.0028, cur, start, 20);
+        updateFlatArcGeometryInPlace(arcMesh.geometry, rBase, rOut, cur, start, 20);
       }
     };
     updateVisual(initial);
@@ -1307,7 +2090,7 @@ export class ModuleBuilder3D {
       bipolar,
       value: initial,
       defaultValue: bipolar ? 0.5 : defaultNorm,
-      color: currentColor,
+      color: colorHex,
       hitMesh,
       xr: {
         frame: root,
@@ -1318,7 +2101,6 @@ export class ModuleBuilder3D {
       ...(formatValue ? { formatValue } : {}),
       updateVisual,
       setColor: (hex: string) => {
-        currentColor = hex;
         ptrMat.color.set(hex);
         arcMat.color.set(hex);
         if (skirtColorMat) {
@@ -1344,20 +2126,166 @@ export class ModuleBuilder3D {
     colorHex: string,
     defaultNorm: number,
     formatValue?: (norm: number) => string,
-    isBipolar?: () => boolean
+    isBipolar?: () => boolean,
+    silkscreen: ModuleSilkscreenCollector | null = null
   ): InteractiveControl3D {
     const colGroup = new THREE.Group();
     colGroup.position.set(x, 0, 0);
 
-    // Mount recessed shadow pocket + inner slot LED light pipes behind the seamless pierced faceplate
     const isPreview = this.activeSkinId === 'neon_preview';
+    const slotScale = (travel + FADER_SLOT_END_CLEARANCE) / (DEFAULT_FADER_TRAVEL + FADER_SLOT_END_CLEARANCE);
+    const slotOffsetY = FADER_SLOT_CENTER_Y * (1 - slotScale);
+    const longThrow = travel > DEFAULT_FADER_TRAVEL;
+    const capWidthScale = longThrow ? 0.032 / 0.019 : 1;
+    const capHeightScale = longThrow ? 0.018 / 0.0135 : 1;
+    const slider = new THREE.Group();
+    const controlKey = `${nodeId}.${paramId}`;
+
+    if (silkscreen) {
+      silkscreen.labels.push({
+        text: label,
+        x,
+        y: longThrow ? -0.044 : -0.022,
+        widthM: 0.044,
+        heightM: 0.011
+      });
+      if (longThrow) {
+        for (let i = 0; i <= 10; i++) {
+          const ty = FADER_SLOT_CENTER_Y + (i / 10 - 0.5) * travel;
+          const left = x + (i % 5 === 0 ? -0.028 : -0.023);
+          const right = x - 0.019;
+          silkscreen.ticks.push({ x0: left, x1: right, y: ty, halfStroke: 0.00055 });
+        }
+      }
+    } else {
+      const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011, isPreview);
+      lbl.position.set(0, longThrow ? -0.044 : -0.022, 0.0048);
+      colGroup.add(lbl);
+      if (longThrow) {
+        const ticks: THREE.Shape[] = [];
+        for (let i = 0; i <= 10; i++) {
+          const y = FADER_SLOT_CENTER_Y + (i / 10 - 0.5) * travel;
+          const left = i % 5 === 0 ? -0.028 : -0.023;
+          const right = -0.019;
+          const halfStroke = 0.00055;
+          const tick = new THREE.Shape();
+          tick.moveTo(left, y - halfStroke);
+          tick.lineTo(right, y - halfStroke);
+          tick.lineTo(right, y + halfStroke);
+          tick.lineTo(left, y + halfStroke);
+          tick.closePath();
+          ticks.push(tick);
+        }
+        const scaleMesh = new THREE.Mesh(
+          new THREE.ShapeGeometry(ticks),
+          new THREE.MeshBasicMaterial({ color: darkInk ? '#12151B' : '#EEF2F7', toneMapped: false })
+        );
+        scaleMesh.name = 'fader_scale';
+        scaleMesh.position.z = 0.0048;
+        colGroup.add(scaleMesh);
+      }
+    }
+
+    const zeroMark = isBipolar
+      ? new THREE.Mesh(this.sharedZeroMarkGeom, this.getZeroMarkMaterial(darkInk, isPreview))
+      : null;
+    if (zeroMark) {
+      zeroMark.name = 'label_zero';
+      zeroMark.position.set(0.023, FADER_SLOT_CENTER_Y, 0.0048);
+      colGroup.add(zeroMark);
+    }
+
+    if (this.stageInstancing) {
+      const slotMat = new THREE.Matrix4().compose(
+        new THREE.Vector3(0, slotOffsetY, 0),
+        new THREE.Quaternion(),
+        new THREE.Vector3(1, slotScale, 1)
+      );
+      const basicWhiteMat = isPreview ? this.sharedBasicWhiteUnmapped : this.sharedBasicWhiteToneMapped;
+      const cavityGeom = this.kit.getGeometry('03_panel_slotted_fader.glb', 'cavity_well');
+      const railsGeom = this.kit.getGeometry('03_panel_slotted_fader.glb', 'led_rails');
+      const carriageGeom = this.kit.getGeometry('06_fader_tbar_tang.glb', 'carriage');
+      const tangGeom = this.kit.getGeometry('06_fader_tbar_tang.glb', 'steel_tang');
+      const tbarGeom = this.kit.getGeometry('06_fader_tbar_tang.glb', 'tbar_cap');
+      const lineGeom = this.kit.getGeometry('06_fader_tbar_tang.glb', 'center_line');
+
+      this.addInstancedPart('fader_cavity', cavityGeom, this.mats.recessedWell, colGroup, {
+        localMatrix: slotMat
+      });
+      const railHandle = this.addInstancedPart(
+        isPreview ? 'fader_rails_raw' : 'fader_rails_tone',
+        railsGeom,
+        basicWhiteMat,
+        colGroup,
+        { localMatrix: slotMat, colorHex }
+      );
+
+      const tbarLocal = new THREE.Matrix4().makeScale(capWidthScale, capHeightScale, 1);
+      const lineLocal = new THREE.Matrix4().makeScale(capWidthScale, 1, 1);
+      const carriageHandle = this.addInstancedPart('fader_carriage', carriageGeom, this.mats.recessedWell, slider);
+      const tangHandle = this.addInstancedPart('fader_tang', tangGeom, this.mats.stainlessMachined, slider);
+      const tbarHandle = this.addInstancedPart('fader_tbar', tbarGeom, this.mats.knurledBody, slider, {
+        localMatrix: tbarLocal
+      });
+      const lineHandle = this.addInstancedPart(
+        isPreview ? 'fader_line_raw' : 'fader_line_tone',
+        lineGeom,
+        basicWhiteMat,
+        slider,
+        { localMatrix: lineLocal, colorHex }
+      );
+      const sliderHandles = [carriageHandle, tangHandle, tbarHandle, lineHandle];
+
+      const tbarHitProxy = new THREE.Mesh(tbarGeom, this.sharedHitProxyMat);
+      tbarHitProxy.layers.set(HIT_PROXY_LAYER);
+      tbarHitProxy.scale.set(capWidthScale, capHeightScale, 1);
+      tbarHitProxy.userData = {
+        controlKey,
+        hudHalfSize: [longThrow ? 0.018 : 0.012, longThrow ? 0.012 : 0.009]
+      };
+      slider.add(tbarHitProxy);
+      colGroup.add(slider);
+      parent.add(colGroup);
+
+      const updateVisual = (norm: number) => {
+        slider.position.y = FADER_SLOT_CENTER_Y + (norm - 0.5) * travel;
+        for (let i = 0; i < sliderHandles.length; i++) {
+          this.syncHandleMatrix(sliderHandles[i]!);
+        }
+        if (zeroMark) zeroMark.position.y = FADER_SLOT_CENTER_Y + (isBipolar?.() ? 0 : travel / 2);
+      };
+      updateVisual(initial);
+
+      return {
+        nodeId,
+        nodeIndex,
+        paramId,
+        paramIndex,
+        label,
+        kind: 'fader',
+        steps: 0,
+        value: initial,
+        get bipolar() { return isBipolar?.() ?? false; },
+        get defaultValue() { return isBipolar ? (isBipolar() ? 0.5 : 0) : defaultNorm; },
+        color: colorHex,
+        hitMesh: tbarHitProxy,
+        xr: { frame: colGroup, glowAnchor: slider, hitMeshes: [tbarHitProxy], glowSize: [longThrow ? 0.046 : 0.032, longThrow ? 0.030 : 0.025], travel },
+        ...(formatValue ? { formatValue } : {}),
+        updateVisual,
+        setColor: (hex: string) => {
+          this.updateHandleColor(railHandle, hex);
+          this.updateHandleColor(lineHandle, hex);
+        }
+      };
+    }
+
+    // Non-instanced fallback (PalettePreview3D)
     const cavity = this.kit.createMesh('03_panel_slotted_fader.glb', 'cavity_well', this.mats.recessedWell);
     const railMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
     const rails = this.kit.createMesh('03_panel_slotted_fader.glb', 'led_rails', railMat);
-    const slotScale = (travel + FADER_SLOT_END_CLEARANCE) / (DEFAULT_FADER_TRAVEL + FADER_SLOT_END_CLEARANCE);
     for (const mesh of [cavity, rails]) {
       mesh.scale.y = slotScale;
-      mesh.position.y = FADER_SLOT_CENTER_Y * (1 - slotScale);
+      mesh.position.y = slotOffsetY;
     }
 
     const carriage = this.kit.createMesh('06_fader_tbar_tang.glb', 'carriage', this.mats.recessedWell);
@@ -1366,46 +2294,12 @@ export class ModuleBuilder3D {
     const lineMat = new THREE.MeshBasicMaterial({ color: colorHex, toneMapped: !isPreview });
     const line = this.kit.createMesh('06_fader_tbar_tang.glb', 'center_line', lineMat);
 
-    const longThrow = travel > DEFAULT_FADER_TRAVEL;
-    if (longThrow) {
-      const ticks: THREE.Shape[] = [];
-      for (let i = 0; i <= 10; i++) {
-        const y = FADER_SLOT_CENTER_Y + (i / 10 - 0.5) * travel;
-        const left = i % 5 === 0 ? -0.028 : -0.023;
-        const right = -0.019;
-        const halfStroke = 0.00055;
-        const tick = new THREE.Shape();
-        tick.moveTo(left, y - halfStroke);
-        tick.lineTo(right, y - halfStroke);
-        tick.lineTo(right, y + halfStroke);
-        tick.lineTo(left, y + halfStroke);
-        tick.closePath();
-        ticks.push(tick);
-      }
-      const scale = new THREE.Mesh(
-        new THREE.ShapeGeometry(ticks),
-        new THREE.MeshBasicMaterial({ color: darkInk ? '#12151B' : '#EEF2F7', toneMapped: false })
-      );
-      scale.name = 'fader_scale';
-      scale.position.z = 0.0048;
-      colGroup.add(scale);
-    }
-    const capWidthScale = longThrow ? 0.032 / 0.019 : 1;
-    tbar.scale.set(capWidthScale, longThrow ? 0.018 / 0.0135 : 1, 1);
+    tbar.scale.set(capWidthScale, capHeightScale, 1);
     line.scale.x = capWidthScale;
-    const slider = new THREE.Group();
     slider.add(carriage, tang, tbar, line);
-    tbar.userData = { controlKey: `${nodeId}.${paramId}` };
+    tbar.userData = { controlKey };
 
-    const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011, isPreview);
-    lbl.position.set(0, longThrow ? -0.044 : -0.022, 0.0048);
-    const zeroMark = isBipolar ? createOperationalLabelMesh('0', darkInk, 0.008, 0.009, isPreview) : null;
-    if (zeroMark) {
-      zeroMark.position.set(0.023, FADER_SLOT_CENTER_Y, 0.0048);
-      colGroup.add(zeroMark);
-    }
-
-    colGroup.add(cavity, rails, slider, lbl);
+    colGroup.add(cavity, rails, slider);
     parent.add(colGroup);
 
     const updateVisual = (norm: number) => {
@@ -1453,33 +2347,147 @@ export class ModuleBuilder3D {
     stateLabels?: readonly string[],
     scale = 1.0,
     zOffset = 0.0042,
-    invertLed = false
+    invertLed = false,
+    silkscreen: ModuleSilkscreenCollector | null = null
   ): InteractiveControl3D {
     const btnGroup = new THREE.Group();
     btnGroup.position.set(x, y, zOffset);
     btnGroup.scale.set(scale, scale, scale);
 
-    const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
     const stateIdx = Math.round(initial * (steps - 1));
     const initLit = invertLed ? stateIdx === 0 : stateIdx > 0;
     const stateColor =
       steps > 2 && initLit
         ? STUDIO_PALETTE_5[(stateIdx - 1) % STUDIO_PALETTE_5.length]!.hex
         : colorHex;
+    const controlKey = `${nodeId}.${paramId}`;
 
+    if (silkscreen) {
+      silkscreen.labels.push({
+        text: label,
+        x,
+        y: y - 0.016 * scale,
+        widthM: 0.044 * scale,
+        heightM: 0.011 * scale
+      });
+    } else {
+      const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011, this.activeSkinId === 'neon_preview');
+      lbl.position.set(0, -0.016, 0.0015);
+      btnGroup.add(lbl);
+    }
+
+    if (this.stageInstancing) {
+      const wellGeom = this.kit.getGeometry('07_led_chiclet_bezel.glb', 'bezel_well');
+      const capGeom = this.kit.getGeometry('07_led_chiclet_bezel.glb', 'frosted_cap');
+
+      this.addInstancedPart('led_well', wellGeom, this.mats.recessedWell, btnGroup);
+      const capLocal = new THREE.Matrix4().makeTranslation(0, 0, initLit ? -0.0012 : 0.0);
+      const capHandle = this.addInstancedPart('led_btn_cap', capGeom, this.sharedInstancedLedCapMat, btnGroup, {
+        localMatrix: capLocal,
+        colorHex: stateColor,
+        attrKind: 'lit',
+        lit: initLit ? 1.0 : 0.0
+      });
+
+      const haloBaseLocal = new THREE.Matrix4().makeTranslation(0, 0, 0.0022);
+      const haloBaseHandle = this.addInstancedPart(
+        'led_btn_halo',
+        this.sharedHaloQuadGeom,
+        this.sharedInstancedLedHaloMat,
+        btnGroup,
+        {
+          localMatrix: haloBaseLocal,
+          colorHex: stateColor,
+          attrKind: 'lit',
+          lit: initLit ? 1.0 : 0.0
+        }
+      );
+
+      const capScale = 0.044 / 0.058;
+      const haloCapLocal = new THREE.Matrix4().makeScale(capScale, capScale, 1);
+      haloCapLocal.elements[14] = initLit ? 0.0080 : 0.0092;
+      const haloCapHandle = this.addInstancedPart(
+        'led_btn_halo',
+        this.sharedHaloQuadGeom,
+        this.sharedInstancedLedHaloMat,
+        btnGroup,
+        {
+          localMatrix: haloCapLocal,
+          colorHex: stateColor,
+          attrKind: 'lit',
+          lit: initLit ? 1.0 : 0.0
+        }
+      );
+
+      const capHitProxy = new THREE.Mesh(capGeom, this.sharedHitProxyMat);
+      capHitProxy.layers.set(HIT_PROXY_LAYER);
+      capHitProxy.userData = { controlKey, hudHalfSize: [0.011 * scale, 0.011 * scale] };
+      btnGroup.add(capHitProxy);
+      parent.add(btnGroup);
+
+      let customHex = colorHex;
+      let lastNorm = initial;
+      const updateVisual = (norm: number) => {
+        lastNorm = norm;
+        const idx = Math.round(norm * (steps - 1));
+        const lit = invertLed ? idx === 0 : idx > 0;
+        const litF = lit ? 1.0 : 0.0;
+        const col =
+          steps > 2 && lit
+            ? STUDIO_PALETTE_5[(idx - 1) % STUDIO_PALETTE_5.length]!.hex
+            : customHex;
+        this.updateHandleLit(capHandle, litF);
+        this.updateHandleColor(capHandle, col);
+        capLocal.elements[14] = lit ? -0.0012 : 0.0;
+        this.syncHandleMatrix(capHandle);
+
+        this.updateHandleLit(haloBaseHandle, litF);
+        this.updateHandleColor(haloBaseHandle, col);
+        this.updateHandleLit(haloCapHandle, litF);
+        this.updateHandleColor(haloCapHandle, col);
+        haloCapLocal.elements[14] = lit ? 0.0080 : 0.0092;
+        this.syncHandleMatrix(haloCapHandle);
+      };
+
+      return {
+        nodeId,
+        nodeIndex,
+        paramId,
+        paramIndex,
+        label,
+        kind: 'led_button',
+        steps,
+        value: initial,
+        defaultValue: initial,
+        color: colorHex,
+        hitMesh: capHitProxy,
+        formatValue: (n) => {
+          const idx = Math.round(n * Math.max(1, steps - 1));
+          return stateLabels?.[idx] ?? `${idx + 1}/${steps}`;
+        },
+        updateVisual,
+        setColor: (hex: string) => {
+          customHex = hex;
+          updateVisual(lastNorm);
+        }
+      };
+    }
+
+    // Non-instanced fallback (PalettePreview3D)
+    const well = this.kit.createMesh('07_led_chiclet_bezel.glb', 'bezel_well', this.mats.recessedWell);
     const capMat = createLedCapMaterial(stateColor, initLit);
     const cap = this.kit.createMesh('07_led_chiclet_bezel.glb', 'frosted_cap', capMat);
     const haloMat = createLedHaloMaterial(stateColor, initLit);
-    const haloBase = new THREE.Mesh(new THREE.PlaneGeometry(0.058, 0.058), haloMat);
+    const haloBase = new THREE.Mesh(this.sharedHaloQuadGeom, haloMat);
     haloBase.position.z = 0.0022;
-    const haloCap = new THREE.Mesh(new THREE.PlaneGeometry(0.044, 0.044), haloMat);
-    haloCap.position.z = 0.0092;
+    haloBase.visible = initLit;
+    const haloCap = new THREE.Mesh(this.sharedHaloQuadGeom, haloMat);
+    haloCap.scale.set(0.044 / 0.058, 0.044 / 0.058, 1);
+    haloCap.position.z = initLit ? 0.0080 : 0.0092;
+    haloCap.visible = initLit;
 
-    const lbl = createOperationalLabelMesh(label, darkInk, 0.044, 0.011, this.activeSkinId === 'neon_preview');
-    lbl.position.set(0, -0.016, 0.0015);
-
-    cap.userData = { controlKey: `${nodeId}.${paramId}` };
-    btnGroup.add(well, haloBase, cap, haloCap, lbl);
+    cap.userData = { controlKey };
+    btnGroup.add(well, haloBase, cap, haloCap);
     parent.add(btnGroup);
 
     let customHex = colorHex;
@@ -1498,6 +2506,8 @@ export class ModuleBuilder3D {
       haloMat.uniforms.uColor!.value.set(col);
       cap.position.z = lit ? -0.0012 : 0.0;
       haloCap.position.z = lit ? 0.0080 : 0.0092;
+      haloBase.visible = lit;
+      haloCap.visible = lit;
     };
 
     return {
@@ -1686,17 +2696,13 @@ export class ModuleBuilder3D {
       ladder.lastPeakL = peakLIdx;
       ladder.lastPeakR = peakRIdx;
       for (let s = 0; s < 12; s++) {
-        const segHex =
-          s < 7
-            ? STUDIO_PALETTE_5[3].hex
-            : s < 10
-              ? STUDIO_PALETTE_5[2].hex
-              : STUDIO_PALETTE_5[1].hex;
+        const segColor = s < 7 ? VU_COLOR_LOW : s < 10 ? VU_COLOR_MID : VU_COLOR_HI;
         const onL = s < litL || s === peakLIdx;
         const onR = s < litR || s === peakRIdx;
-        ladder.segmentsL[s]!.color.set(onL ? segHex : '#141820');
-        ladder.segmentsR[s]!.color.set(onR ? segHex : '#141820');
+        ladder.instanced.setColorAt(s, onL ? segColor : VU_COLOR_OFF);
+        ladder.instanced.setColorAt(12 + s, onR ? segColor : VU_COLOR_OFF);
       }
+      if (ladder.instanced.instanceColor) ladder.instanced.instanceColor.needsUpdate = true;
     }
 
     for (const seqInfo of this.seqNodes) {

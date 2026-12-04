@@ -241,11 +241,11 @@ function makeUnitCapsuleAlongY(): THREE.LatheGeometry {
 
 /**
  * Zero-Primitive articulated 3D hand visual for WebXR hand tracking:
- * 24 machined capsule phalanx bones + glowing index-tip poke bead + pinch halo ring.
+ * 24 machined capsule phalanx bones batched into 1 InstancedMesh + index-tip poke bead + pinch halo ring.
  */
 export class XrHandVisual {
   readonly group = new THREE.Group();
-  private readonly boneMeshes: THREE.Mesh[] = [];
+  private readonly bonesMesh: THREE.InstancedMesh;
   private readonly tipBeacon: THREE.Mesh;
   private readonly pinchHalo: THREE.Mesh;
   private readonly boneGeom: THREE.LatheGeometry;
@@ -254,6 +254,9 @@ export class XrHandVisual {
   private readonly upY = new THREE.Vector3(0, 1, 0);
   private readonly tmpDir = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpScale = new THREE.Vector3();
+  private readonly tmpMat = new THREE.Matrix4();
+  private readonly zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
 
   constructor(initialHex: string) {
     this.group.name = 'xr_hand_visual';
@@ -273,12 +276,13 @@ export class XrHandVisual {
       toneMapped: false
     });
 
+    this.bonesMesh = new THREE.InstancedMesh(this.boneGeom, this.boneMat, HAND_BONE_PAIRS.length);
+    this.bonesMesh.frustumCulled = false;
     for (let i = 0; i < HAND_BONE_PAIRS.length; i++) {
-      const m = new THREE.Mesh(this.boneGeom, this.boneMat);
-      m.frustumCulled = false;
-      this.boneMeshes.push(m);
-      this.group.add(m);
+      this.bonesMesh.setMatrixAt(i, this.zeroMat);
     }
+    this.bonesMesh.instanceMatrix.needsUpdate = true;
+    this.group.add(this.bonesMesh);
 
     // Glowing index fingertip poke cursor
     this.tipBeacon = new THREE.Mesh(new THREE.RingGeometry(0.004, 0.0075, 20), this.accentMat);
@@ -305,24 +309,23 @@ export class XrHandVisual {
       const [aName, bName, radius] = HAND_BONE_PAIRS[i]!;
       const pa = jointPos.get(aName);
       const pb = jointPos.get(bName);
-      const mesh = this.boneMeshes[i]!;
       if (!pa || !pb) {
-        mesh.visible = false;
+        this.bonesMesh.setMatrixAt(i, this.zeroMat);
         continue;
       }
       this.tmpDir.subVectors(pb, pa);
       const len = this.tmpDir.length();
       if (len < 1e-4) {
-        mesh.visible = false;
+        this.bonesMesh.setMatrixAt(i, this.zeroMat);
         continue;
       }
-      mesh.visible = true;
-      mesh.position.copy(pa);
       this.tmpDir.divideScalar(len);
       this.tmpQuat.setFromUnitVectors(this.upY, this.tmpDir);
-      mesh.quaternion.copy(this.tmpQuat);
-      mesh.scale.set(radius, len, radius);
+      this.tmpScale.set(radius, len, radius);
+      this.tmpMat.compose(pa, this.tmpQuat, this.tmpScale);
+      this.bonesMesh.setMatrixAt(i, this.tmpMat);
     }
+    this.bonesMesh.instanceMatrix.needsUpdate = true;
 
     this.tipBeacon.position.copy(state.indexTip);
     this.tipBeacon.quaternion.copy(cameraQuat);
@@ -335,6 +338,7 @@ export class XrHandVisual {
   }
 
   dispose(): void {
+    this.bonesMesh.dispose();
     this.boneGeom.dispose();
     this.tipBeacon.geometry.dispose();
     this.pinchHalo.geometry.dispose();

@@ -134,7 +134,10 @@ describe('WebXR Hand Tracking gestures, de-jitter & PalmQuickDock3D', () => {
       ['index-finger-tip', snap.indexTip]
     ]);
     vis.updateFromJoints(jMap, st, new THREE.Quaternion());
-    expect(vis.group.children.length).toBeGreaterThanOrEqual(24);
+    const bonesInst = vis.group.children.find((c): c is THREE.InstancedMesh => c instanceof THREE.InstancedMesh);
+    expect(bonesInst).toBeDefined();
+    expect(bonesInst!.count).toBe(24);
+    expect(vis.group.children.length).toBe(3); // 1 instanced bone mesh + tip beacon + pinch halo
     vis.dispose();
   });
 });

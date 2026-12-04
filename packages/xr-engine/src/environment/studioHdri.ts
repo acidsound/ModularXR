@@ -73,7 +73,6 @@ export function createZeroGSpaceDustMotes(count = 120): {
 } {
   const geom = new THREE.BufferGeometry();
   const positions = new Float32Array(count * 3);
-  const baseY = new Float32Array(count);
   const colors = new Float32Array(count * 3);
   const phases = new Float32Array(count);
 
@@ -87,7 +86,6 @@ export function createZeroGSpaceDustMotes(count = 120): {
     positions[i * 3] = x;
     positions[i * 3 + 1] = y;
     positions[i * 3 + 2] = z;
-    baseY[i] = y;
     phases[i] = i * 0.47;
 
     tmpColor.set(STUDIO_PALETTE_5[i % STUDIO_PALETTE_5.length]!.hex);
@@ -98,12 +96,39 @@ export function createZeroGSpaceDustMotes(count = 120): {
 
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geom.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
 
-  const mat = new THREE.PointsMaterial({
-    size: 0.010,
-    vertexColors: true,
+  // Pure GPU vertex animation: zero per-frame CPU loop and zero buffer upload at 120Hz
+  const uTime = { value: 0 };
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime,
+      uOpacity: { value: 0.38 }
+    },
+    vertexShader: /* glsl */ `
+      attribute float aPhase;
+      attribute vec3 color;
+      uniform float uTime;
+      varying vec3 vColor;
+      void main() {
+        vColor = color;
+        vec3 p = position;
+        p.y += sin(uTime * 0.45 + aPhase) * 0.045;
+        vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mvPos;
+        gl_PointSize = clamp(12.0 / max(-mvPos.z, 0.25), 1.5, 6.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uOpacity;
+      varying vec3 vColor;
+      void main() {
+        vec2 d = gl_PointCoord - vec2(0.5);
+        if (dot(d, d) > 0.25) discard;
+        gl_FragColor = vec4(vColor, uOpacity);
+      }
+    `,
     transparent: true,
-    opacity: 0.38,
     depthWrite: false
   });
 
@@ -113,11 +138,7 @@ export function createZeroGSpaceDustMotes(count = 120): {
   return {
     points,
     update: (timeSec: number) => {
-      const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
-      for (let i = 0; i < count; i++) {
-        posAttr.setY(i, baseY[i]! + Math.sin(timeSec * 0.45 + phases[i]!) * 0.045);
-      }
-      posAttr.needsUpdate = true;
+      uTime.value = timeSec;
     }
   };
 }

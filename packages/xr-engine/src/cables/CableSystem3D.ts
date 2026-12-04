@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { getStageSkin, type MxrCable, type StageSkinTokens } from '@modularxr/scene-schema';
 import type { KitAssetLoader } from '../assets/KitAssetLoader.js';
-import { createContainedCoreCableMaterial, createPreviewSolidMaterial } from '../shaders/materials.js';
+import {
+  HIT_PROXY_LAYER,
+  createContainedCoreCableMaterial,
+  createPreviewSolidMaterial
+} from '../shaders/materials.js';
 
 export const DEFAULT_CABLE_RADIUS_M = 0.0028;
 export const PLUG_THROAT_OFFSET_M = 0.0215;
@@ -210,7 +214,6 @@ interface RenderedCable {
   group: THREE.Group;
   plugA: THREE.Group;
   plugB: THREE.Group;
-  barrels: THREE.Mesh[];
   boots: THREE.Mesh[];
   plugHits: THREE.Object3D[];
   tubeMesh: THREE.Mesh;
@@ -230,11 +233,24 @@ export class CableSystem3D {
   private visibilityMode: CableVisibilityMode = 'solid';
   private activeSkin: StageSkinTokens = getStageSkin('studio_metal');
   private readonly previewBarrelMat: THREE.ShaderMaterial;
+  private readonly sharedPlugHitGeom = new THREE.PlaneGeometry(0.024, 0.024);
+  private readonly sharedPlugHitMat = new THREE.MeshBasicMaterial({
+    colorWrite: false,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  private barrelInstanced: THREE.InstancedMesh | null = null;
+  private barrelCapacity = 0;
   private suppressedCableId: string | null = null;
   private readonly tmpP0 = new THREE.Vector3();
   private readonly tmpN0 = new THREE.Vector3();
   private readonly tmpP1 = new THREE.Vector3();
   private readonly tmpN1 = new THREE.Vector3();
+  private readonly tmpThroat0 = new THREE.Vector3();
+  private readonly tmpThroat1 = new THREE.Vector3();
+  private readonly tmpUnitN = new THREE.Vector3();
+  private readonly tmpPlugMat = new THREE.Matrix4();
+  private readonly tmpUnitScale = new THREE.Vector3(1, 1, 1);
   private readonly tmpGhostPStart = new THREE.Vector3();
   private readonly tmpGhostNStart = new THREE.Vector3();
   private readonly tmpGhostNEnd = new THREE.Vector3();
@@ -263,6 +279,49 @@ export class CableSystem3D {
     for (const [id, item] of this.items.entries()) {
       item.group.visible = id !== cableId;
     }
+    this.syncBarrelInstances();
+  }
+
+  private syncBarrelInstances(): void {
+    const needed = this.items.size * 2;
+    if (needed === 0) {
+      if (this.barrelInstanced) {
+        this.barrelInstanced.count = 0;
+        this.barrelInstanced.visible = false;
+      }
+      return;
+    }
+    const isNeon = this.activeSkin.id === 'neon_preview';
+    const barrelMat = isNeon ? this.previewBarrelMat : this.stainlessMat;
+    const parts = this.getPlugPartsForSkin(this.activeSkin.id);
+    const barrelGeom = this.kit.getGeometry('10_plug_dome_boot.glb', parts.barrelName);
+
+    if (!this.barrelInstanced || needed > this.barrelCapacity) {
+      if (this.barrelInstanced) {
+        this.group.remove(this.barrelInstanced);
+        this.barrelInstanced.dispose();
+      }
+      this.barrelCapacity = Math.max(needed, 64);
+      this.barrelInstanced = new THREE.InstancedMesh(barrelGeom, barrelMat, this.barrelCapacity);
+      this.barrelInstanced.name = 'cable_plug_barrels_instanced';
+      this.barrelInstanced.frustumCulled = false;
+      this.group.add(this.barrelInstanced);
+    } else {
+      if (this.barrelInstanced.geometry !== barrelGeom) this.barrelInstanced.geometry = barrelGeom;
+      if (this.barrelInstanced.material !== barrelMat) this.barrelInstanced.material = barrelMat;
+    }
+
+    let idx = 0;
+    for (const [id, item] of this.items.entries()) {
+      if (id === this.suppressedCableId) continue;
+      this.tmpPlugMat.compose(item.plugA.position, item.plugA.quaternion, this.tmpUnitScale);
+      this.barrelInstanced.setMatrixAt(idx++, this.tmpPlugMat);
+      this.tmpPlugMat.compose(item.plugB.position, item.plugB.quaternion, this.tmpUnitScale);
+      this.barrelInstanced.setMatrixAt(idx++, this.tmpPlugMat);
+    }
+    this.barrelInstanced.count = idx;
+    this.barrelInstanced.visible = idx > 0;
+    this.barrelInstanced.instanceMatrix.needsUpdate = true;
   }
 
   setVisibilityMode(mode: CableVisibilityMode): void {
@@ -298,18 +357,12 @@ export class CableSystem3D {
     const radiusChanged = Math.abs(this.activeSkin.cable.radiusM - skin.cable.radiusM) > 1e-5;
     this.activeSkin = skin;
     const isNeon = skin.id === 'neon_preview';
-    const barrelMat = isNeon ? this.previewBarrelMat : this.stainlessMat;
     const parts = this.getPlugPartsForSkin(skin.id);
-    const barrelGeom = this.kit.getGeometry('10_plug_dome_boot.glb', parts.barrelName);
     const bootGeom = this.kit.getGeometry('10_plug_dome_boot.glb', parts.bootName);
 
     for (const item of this.items.values()) {
       item.material.uniforms.uCoreGlow!.value = skin.cable.coreGlow;
       item.material.uniforms.uSheathTint!.value.set(skin.cable.sheathTint);
-      for (const b of item.barrels) {
-        b.material = barrelMat;
-        if (barrelGeom && prevId !== skin.id) b.geometry = barrelGeom;
-      }
       for (const bt of item.boots) {
         bt.material = isNeon ? item.neonBootMat : item.bootMat;
         if (bootGeom && prevId !== skin.id) bt.geometry = bootGeom;
@@ -323,6 +376,8 @@ export class CableSystem3D {
     }
     if (radiusChanged || prevId !== skin.id) {
       this.refreshTransforms(jackMap);
+    } else {
+      this.syncBarrelInstances();
     }
   }
 
@@ -355,13 +410,18 @@ export class CableSystem3D {
     }
   }
 
-  private orientPlugToJack(plugGroup: THREE.Group, pos: THREE.Vector3, normal: THREE.Vector3): THREE.Vector3 {
-    const unitN = normal.clone().normalize();
+  private orientPlugToJack(
+    plugGroup: THREE.Group,
+    pos: THREE.Vector3,
+    normal: THREE.Vector3,
+    outThroat: THREE.Vector3
+  ): THREE.Vector3 {
+    this.tmpUnitN.copy(normal).normalize();
     plugGroup.position.copy(pos);
-    this.qAlign.setFromUnitVectors(this.zAxis, unitN);
+    this.qAlign.setFromUnitVectors(this.zAxis, this.tmpUnitN);
     plugGroup.quaternion.copy(this.qAlign);
     const { throatOffset } = this.getPlugPartsForSkin(this.activeSkin.id);
-    return pos.clone().addScaledVector(unitN, throatOffset);
+    return outThroat.copy(pos).addScaledVector(this.tmpUnitN, throatOffset);
   }
 
   private rebuildPlugHitList(): void {
@@ -416,31 +476,26 @@ export class CableSystem3D {
         });
 
         const isNeon = this.activeSkin.id === 'neon_preview';
-        const barrelMat = isNeon ? this.previewBarrelMat : this.stainlessMat;
         const activeBootMat: THREE.Material = isNeon ? neonBootMat : bootMat;
         const parts = this.getPlugPartsForSkin(this.activeSkin.id);
-        const makePlug = (end: 'from' | 'to', jKey: string): { plug: THREE.Group; barrel: THREE.Mesh; boot: THREE.Mesh; hits: THREE.Object3D[] } => {
+        const makePlug = (end: 'from' | 'to', jKey: string): { plug: THREE.Group; boot: THREE.Mesh; hits: THREE.Object3D[] } => {
           const plug = new THREE.Group();
-          const barrel = this.kit.createMesh('10_plug_dome_boot.glb', parts.barrelName, barrelMat);
           const boot = this.kit.createMesh('10_plug_dome_boot.glb', parts.bootName, activeBootMat);
-          const hitPad = new THREE.Mesh(
-            new THREE.PlaneGeometry(0.024, 0.024),
-            new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide })
-          );
+          const hitPad = new THREE.Mesh(this.sharedPlugHitGeom, this.sharedPlugHitMat);
+          hitPad.layers.set(HIT_PROXY_LAYER);
           hitPad.position.z = 0.014;
           const meta: PlugHitInfo = { cableId: cable.id, end, jackKey: jKey };
-          barrel.userData = { plugInfo: meta, cableId: cable.id };
           boot.userData = { plugInfo: meta, cableId: cable.id };
           hitPad.userData = { plugInfo: meta, cableId: cable.id };
-          plug.add(barrel, boot, hitPad);
-          return { plug, barrel, boot, hits: [hitPad, boot, barrel] };
+          plug.add(boot, hitPad);
+          return { plug, boot, hits: [hitPad, boot] };
         };
 
         const pA = makePlug('from', fromKey);
         const pB = makePlug('to', toKey);
 
-        const throat0 = this.orientPlugToJack(pA.plug, this.tmpP0, this.tmpN0);
-        const throat1 = this.orientPlugToJack(pB.plug, this.tmpP1, this.tmpN1);
+        const throat0 = this.orientPlugToJack(pA.plug, this.tmpP0, this.tmpN0, this.tmpThroat0);
+        const throat1 = this.orientPlugToJack(pB.plug, this.tmpP1, this.tmpN1, this.tmpThroat1);
 
         const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
         const geom = buildSweptTubeGeometry(throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
@@ -463,7 +518,6 @@ export class CableSystem3D {
           group: g,
           plugA: pA.plug,
           plugB: pB.plug,
-          barrels: [pA.barrel, pB.barrel],
           boots: [pA.boot, pB.boot],
           plugHits: [...pA.hits, ...pB.hits],
           tubeMesh,
@@ -487,7 +541,7 @@ export class CableSystem3D {
         existing.neonBootMat.uniforms.uBaseColor!.value.set(nc.r, nc.g, nc.b);
         existing.neonBootMat.uniforms.uEmissive!.value.set(nc.r, nc.g, nc.b);
         for (let i = 0; i < existing.plugHits.length; i++) {
-          const end: 'from' | 'to' = i < 3 ? 'from' : 'to';
+          const end: 'from' | 'to' = i < 2 ? 'from' : 'to';
           existing.plugHits[i]!.userData = {
             plugInfo: { cableId: cable.id, end, jackKey: end === 'from' ? fromKey : toKey } satisfies PlugHitInfo,
             cableId: cable.id
@@ -495,14 +549,15 @@ export class CableSystem3D {
         }
         this.applyVisibilityToItem(existing);
         if (forceRebuild) {
-          const throat0 = this.orientPlugToJack(existing.plugA, this.tmpP0, this.tmpN0);
-          const throat1 = this.orientPlugToJack(existing.plugB, this.tmpP1, this.tmpN1);
+          const throat0 = this.orientPlugToJack(existing.plugA, this.tmpP0, this.tmpN0, this.tmpThroat0);
+          const throat1 = this.orientPlugToJack(existing.plugB, this.tmpP1, this.tmpN1, this.tmpThroat1);
           const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
           updateSweptTubeGeometryInPlace(existing.tubeMesh.geometry, throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
         }
       }
     }
     this.rebuildPlugHitList();
+    this.syncBarrelInstances();
   }
 
   refreshTransforms(jackMap: ReadonlyMap<string, JackWorldBinding>): void {
@@ -512,11 +567,12 @@ export class CableSystem3D {
       if (!srcJack || !dstJack) continue;
       srcJack.getWorldTransform(this.tmpP0, this.tmpN0);
       dstJack.getWorldTransform(this.tmpP1, this.tmpN1);
-      const throat0 = this.orientPlugToJack(item.plugA, this.tmpP0, this.tmpN0);
-      const throat1 = this.orientPlugToJack(item.plugB, this.tmpP1, this.tmpN1);
+      const throat0 = this.orientPlugToJack(item.plugA, this.tmpP0, this.tmpN0, this.tmpThroat0);
+      const throat1 = this.orientPlugToJack(item.plugB, this.tmpP1, this.tmpN1, this.tmpThroat1);
       const sag = 0.032 + Math.min(0.14, throat0.distanceTo(throat1) * 0.18);
       updateSweptTubeGeometryInPlace(item.tubeMesh.geometry, throat0, this.tmpN0, throat1, this.tmpN1, sag, this.activeSkin.cable.radiusM);
     }
+    this.syncBarrelInstances();
   }
 
   updateGhostCable(

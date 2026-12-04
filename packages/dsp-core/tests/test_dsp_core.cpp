@@ -297,6 +297,108 @@ int main() {
         MX_CHECK(peakRestored > 0.1);
     }
 
+    // 9. 4-Bar 64-Step MatrixSeq16x4 Serial Chain (seq_1 -> seq_2 -> seq_3 -> seq_4)
+    //    Only seq_1 is patched to clk & OneshotSampler; seq_2/seq_3/seq_4 MUST forward triggers!
+    {
+        mx::PatchGraph sg(48000.0);
+        MX_CHECK(sg.add_node("clk", "MasterClockDivider") >= 0);
+        MX_CHECK(sg.add_node("seq_1", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sg.add_node("seq_2", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sg.add_node("seq_3", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sg.add_node("seq_4", "MatrixSeq16x4") >= 0);
+        MX_CHECK(sg.add_node("smp", "OneshotSampler") >= 0);
+
+        MX_CHECK(sg.set_seq_link("seq_1", "seq_2", 1));
+        MX_CHECK(sg.set_seq_link("seq_2", "seq_3", 1));
+        MX_CHECK(sg.set_seq_link("seq_3", "seq_4", 1));
+        MX_CHECK(sg.connect("sc_clk", "clk", "clk_1x", "seq_1", "clk_in"));
+        MX_CHECK(sg.connect("sc_trg", "seq_1", "row1_trig", "smp", "trig_in"));
+        sg.set_master_output("smp", "out", "out");
+
+        // Clear all 4 sequencers, then enable ONLY step 2 on seq_2, seq_3, seq_4 (leaving seq_1 silent)
+        const char* seq_ids[4] = {"seq_1", "seq_2", "seq_3", "seq_4"};
+        for (int b = 0; b < 4; ++b) {
+            for (uint32_t r = 0; r < 4; ++r) {
+                for (uint32_t s = 0; s < 16; ++s) {
+                    MX_CHECK(sg.set_seq_cell_by_id(seq_ids[b], r, s, 0));
+                }
+            }
+        }
+        MX_CHECK(sg.set_seq_cell_by_id("seq_2", 0, 2, 2));
+        MX_CHECK(sg.set_seq_cell_by_id("seq_3", 0, 2, 2));
+        MX_CHECK(sg.set_seq_cell_by_id("seq_4", 0, 2, 2));
+
+        // Short 128-sample DC pulse so each bar trigger decays cleanly within its own bar
+        std::vector<float> pulse(128, 0.5f);
+        MX_CHECK(sg.load_oneshot_sample("smp", pulse.data(), static_cast<uint32_t>(pulse.size())));
+        sg.set_param("smp", "drive", 0.0f, true);
+        sg.set_param("clk", "bpm", 1.0f, true); // Max BPM (~200 BPM -> ~3600 samples/16th, ~57600 samples/bar)
+        sg.set_param("clk", "run", 1.0f, true);
+
+        std::vector<float> sl(128), sr(128);
+        mx::MxTelemetrySnapshot telem{};
+        double bar_peak[4] = {0.0, 0.0, 0.0, 0.0};
+        const int32_t idx1 = sg.find_node_index("seq_1");
+        const int32_t idx2 = sg.find_node_index("seq_2");
+        const int32_t idx3 = sg.find_node_index("seq_3");
+        const int32_t idx4 = sg.find_node_index("seq_4");
+        std::vector<int> observed_global_steps;
+        int prev_global = -1;
+        for (int q = 0; q < 2000; ++q) {
+            sg.process_quantum(sl.data(), sr.data(), 128, &telem);
+            double qpeak = 0.0;
+            for (float v : sl) qpeak = std::max<double>(qpeak, std::abs(v));
+            const int p1 = static_cast<int>(std::lround(telem.port_voltages[idx1 * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            const int p2 = static_cast<int>(std::lround(telem.port_voltages[idx2 * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            const int p3 = static_cast<int>(std::lround(telem.port_voltages[idx3 * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            const int p4 = static_cast<int>(std::lround(telem.port_voltages[idx4 * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            int gstep = -1;
+            if (p1 >= 0) { bar_peak[0] = std::max<double>(bar_peak[0], qpeak); gstep = p1; }
+            else if (p2 >= 0) { bar_peak[1] = std::max<double>(bar_peak[1], qpeak); gstep = 16 + p2; }
+            else if (p3 >= 0) { bar_peak[2] = std::max<double>(bar_peak[2], qpeak); gstep = 32 + p3; }
+            else if (p4 >= 0) { bar_peak[3] = std::max<double>(bar_peak[3], qpeak); gstep = 48 + p4; }
+            if (gstep >= 0 && gstep != prev_global) {
+                observed_global_steps.push_back(gstep);
+                prev_global = gstep;
+            }
+        }
+        MX_CHECK(bar_peak[0] < 1e-4); // Bar 1 silent
+        MX_CHECK(bar_peak[1] > 0.15); // Bar 2 (seq_2) triggered OneshotSampler via seq_1!
+        MX_CHECK(bar_peak[2] > 0.15); // Bar 3 (seq_3) triggered OneshotSampler via seq_1!
+        MX_CHECK(bar_peak[3] > 0.15); // Bar 4 (seq_4) triggered OneshotSampler via seq_1!
+        // Verify exact 0, 1, 2, ..., 63, 0 progression (never starting on 15, never skipping step 16!)
+        MX_CHECK(observed_global_steps.size() >= 65);
+        for (size_t i = 0; i < 65; ++i) {
+            MX_CHECK(observed_global_steps[i] == static_cast<int>(i % 64));
+        }
+
+        // Also verify Parallel Sync (mode=2) stays 100% locked step-for-step with master (0..15)
+        mx::PatchGraph pg(48000.0);
+        MX_CHECK(pg.add_node("clk", "MasterClockDivider") >= 0);
+        MX_CHECK(pg.add_node("seq_m", "MatrixSeq16x4") >= 0);
+        MX_CHECK(pg.add_node("seq_s", "MatrixSeq16x4") >= 0);
+        MX_CHECK(pg.set_seq_link("seq_m", "seq_s", 2));
+        MX_CHECK(pg.connect("pc_clk", "clk", "clk_1x", "seq_m", "clk_in"));
+        pg.set_param("clk", "bpm", 1.0f, true);
+        pg.set_param("clk", "run", 1.0f, true);
+        const int32_t im = pg.find_node_index("seq_m");
+        const int32_t is = pg.find_node_index("seq_s");
+        int seen_parallel_steps = 0;
+        int prev_pm = -1;
+        for (int q = 0; q < 600; ++q) {
+            pg.process_quantum(sl.data(), sr.data(), 128, &telem);
+            const int pm = static_cast<int>(std::lround(telem.port_voltages[im * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            const int ps = static_cast<int>(std::lround(telem.port_voltages[is * mx::MX_TELEMETRY_MAX_PORTS + 7]));
+            MX_CHECK(pm == ps);
+            if (pm >= 0 && pm != prev_pm) {
+                MX_CHECK(pm == (seen_parallel_steps % 16));
+                seen_parallel_steps++;
+                prev_pm = pm;
+            }
+        }
+        MX_CHECK(seen_parallel_steps >= 17);
+    }
+
     std::printf("ALL 19-MODULE C++20 DSP CORE TESTS PASSED (TELEM_BYTES=%zu)\n", sizeof(mx::MxTelemetrySnapshot));
     return 0;
 }

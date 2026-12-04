@@ -501,9 +501,40 @@ void PatchGraph::rebuild_schedule() {
             if (nxt != i && std::find(sched_adj[i].begin(), sched_adj[i].end(), nxt) == sched_adj[i].end()) {
                 sched_adj[i].push_back(nxt);
             }
-            for (uint32_t cons : adj[i]) {
-                if (cons != nxt && std::find(sched_adj[nxt].begin(), sched_adj[nxt].end(), cons) == sched_adj[nxt].end()) {
-                    sched_adj[nxt].push_back(cons);
+            // If i is a serial chain head, ensure ALL tail units in the chain (seq_2, seq_3, seq_4, ...)
+            // execute strictly BEFORE every downstream consumer of the head so forwarded outputs are ready!
+            bool is_tail = false;
+            for (uint32_t k = 0; k < N; ++k) {
+                if (nodes_[k].seq_serial_next_idx == static_cast<int32_t>(i)) {
+                    is_tail = true;
+                    break;
+                }
+            }
+            if (!is_tail) {
+                uint32_t chain[8]{i};
+                uint32_t chain_len = 1u;
+                int32_t cur = nodes_[i].seq_serial_next_idx;
+                while (cur >= 0 && chain_len < 8u) {
+                    const uint32_t cu = static_cast<uint32_t>(cur);
+                    bool seen = false;
+                    for (uint32_t j = 0; j < chain_len; ++j) {
+                        if (chain[j] == cu) { seen = true; break; }
+                    }
+                    if (seen) break;
+                    chain[chain_len++] = cu;
+                    cur = nodes_[cu].seq_serial_next_idx;
+                }
+                for (uint32_t k = 1u; k < chain_len; ++k) {
+                    const uint32_t tail_u = chain[k];
+                    for (uint32_t cons : adj[i]) {
+                        bool in_chain = false;
+                        for (uint32_t j = 0; j < chain_len; ++j) {
+                            if (chain[j] == cons) { in_chain = true; break; }
+                        }
+                        if (!in_chain && std::find(sched_adj[tail_u].begin(), sched_adj[tail_u].end(), cons) == sched_adj[tail_u].end()) {
+                            sched_adj[tail_u].push_back(cons);
+                        }
+                    }
                 }
             }
         }
@@ -762,16 +793,26 @@ void PatchGraph::process_quantum(float* out_l, float* out_r, uint32_t num_frames
         portal_bus_poly_.fill(1u);
 
         for (const auto& group : schedule_) {
-            // Prepare MatrixSeq16x4 parallel slaves before they run
+            // Prepare MatrixSeq16x4 parallel slaves & unstarted serial heads before they run
             for (uint32_t ni : group.node_indices) {
                 auto& n = nodes_[ni];
-                if (n.type_id == "MatrixSeq16x4" && n.seq_parallel_master_idx >= 0) {
+                if (n.type_id != "MatrixSeq16x4") continue;
+                if (n.seq_parallel_master_idx >= 0) {
                     const auto& master = nodes_[static_cast<uint32_t>(n.seq_parallel_master_idx)];
                     if (master.output_buffers.size() >= 6 && chunk > 0) {
                         const int32_t ms = static_cast<int32_t>(std::round(master.output_buffers[5][(chunk - 1u) * MX_MAX_POLY_CHANNELS]));
                         matrix_seq_force_step(n.instance, ms < 0 ? -2 : (ms & 15));
                     }
-                } else if (n.type_id == "MatrixSeq16x4" && n.seq_serial_next_idx < 0 && n.seq_parallel_master_idx < 0) {
+                } else if (n.seq_serial_next_idx >= 0) {
+                    bool is_tail = false;
+                    for (const auto& other : nodes_) {
+                        if (other.seq_serial_next_idx == static_cast<int32_t>(ni)) { is_tail = true; break; }
+                    }
+                    if (!is_tail && !n.seq_chain_started) {
+                        // Keep unstarted serial head in externally-stepped sleep until first clock edge
+                        matrix_seq_force_step(n.instance, -2);
+                    }
+                } else {
                     // Check if standalone (neither chained from nor parallel slave)
                     bool is_tail = false;
                     for (const auto& other : nodes_) {
@@ -783,77 +824,102 @@ void PatchGraph::process_quantum(float* out_l, float* out_r, uint32_t num_frames
 
             process_group(group, chunk, group.is_feedback_scc);
 
-            // Handle MatrixSeq16x4 serial head advancing and chain handoff
+            // Handle MatrixSeq16x4 serial head advancing, chain handoff, and immediate tail->head forwarding
+            // (must happen INSIDE the schedule loop BEFORE downstream Sampler/VCO/ADSR consumers execute!)
             for (uint32_t ni : group.node_indices) {
-                auto& head = nodes_[ni];
-                if (head.type_id != "MatrixSeq16x4" || head.seq_serial_next_idx < 0) continue;
-                bool is_tail = false;
-                for (const auto& other : nodes_) {
-                    if (other.seq_serial_next_idx == static_cast<int32_t>(ni)) { is_tail = true; break; }
-                }
-                if (is_tail) continue;
+                auto& node = nodes_[ni];
+                if (node.type_id != "MatrixSeq16x4") continue;
 
-                // Collect serial chain [head, m1, m2, ...]
-                uint32_t chain[8]{ni};
-                uint32_t chain_len = 1u;
-                int32_t cur = head.seq_serial_next_idx;
-                while (cur >= 0 && chain_len < 8u) {
-                    chain[chain_len++] = static_cast<uint32_t>(cur);
-                    cur = nodes_[static_cast<uint32_t>(cur)].seq_serial_next_idx;
-                }
+                // Check if ni is a serial chain head
+                if (node.seq_serial_next_idx >= 0) {
+                    bool is_tail = false;
+                    for (const auto& other : nodes_) {
+                        if (other.seq_serial_next_idx == static_cast<int32_t>(ni)) { is_tail = true; break; }
+                    }
+                    if (!is_tail) {
+                        uint32_t chain[8]{ni};
+                        uint32_t chain_len = 1u;
+                        int32_t cur = node.seq_serial_next_idx;
+                        while (cur >= 0 && chain_len < 8u) {
+                            const uint32_t cu = static_cast<uint32_t>(cur);
+                            bool seen = false;
+                            for (uint32_t j = 0; j < chain_len; ++j) {
+                                if (chain[j] == cu) { seen = true; break; }
+                            }
+                            if (seen) break;
+                            chain[chain_len++] = cu;
+                            cur = nodes_[cu].seq_serial_next_idx;
+                        }
 
-                const uint32_t ticks = matrix_seq_consume_ticks(head.instance);
-                if (ticks > 0u) {
-                    if (!head.seq_chain_started) {
-                        head.seq_chain_started = true;
-                        head.seq_chain_cursor = 0u;
-                    } else {
-                        head.seq_chain_cursor = (head.seq_chain_cursor + ticks) % (chain_len * 16u);
+                        const uint32_t ticks = matrix_seq_consume_ticks(node.instance);
+                        if (ticks > 0u) {
+                            if (!node.seq_chain_started) {
+                                node.seq_chain_started = true;
+                                node.seq_chain_cursor = 0u;
+                            } else {
+                                node.seq_chain_cursor = (node.seq_chain_cursor + ticks) % (chain_len * 16u);
+                            }
+                        }
+
+                        const uint32_t active_k = node.seq_chain_cursor / 16u;
+                        const uint32_t local_step = node.seq_chain_cursor % 16u;
+                        for (uint32_t k = 0; k < chain_len; ++k) {
+                            matrix_seq_force_step(
+                                nodes_[chain[k]].instance,
+                                (node.seq_chain_started && k == active_k) ? static_cast<int32_t>(local_step) : -2
+                            );
+                        }
+
+                        // If active unit is head and a clock tick just arrived, re-run head immediately
+                        // so Bar 1 steps trigger on the exact same chunk with zero latency
+                        if (node.seq_chain_started && active_k == 0u && ticks > 0u) {
+                            ScheduleGroup single{{ni}, false};
+                            process_group(single, chunk, false);
+                            (void)matrix_seq_consume_ticks(node.instance);
+                        }
+                        continue;
                     }
                 }
 
-                const uint32_t active_k = head.seq_chain_cursor / 16u;
-                const uint32_t local_step = head.seq_chain_cursor % 16u;
-                for (uint32_t k = 0; k < chain_len; ++k) {
-                    matrix_seq_force_step(
-                        nodes_[chain[k]].instance,
-                        (head.seq_chain_started && k == active_k) ? static_cast<int32_t>(local_step) : -2
-                    );
-                }
+                // Otherwise, if ni is the active tail of a serial chain, immediately forward its
+                // triggers/gate/1V-oct outputs onto the chain head BEFORE downstream consumers run!
+                for (uint32_t hi = 0; hi < nodes_.size(); ++hi) {
+                    auto& head = nodes_[hi];
+                    if (head.type_id != "MatrixSeq16x4" || head.seq_serial_next_idx < 0 || !head.seq_chain_started) continue;
+                    bool head_is_tail = false;
+                    for (const auto& other : nodes_) {
+                        if (other.seq_serial_next_idx == static_cast<int32_t>(hi)) { head_is_tail = true; break; }
+                    }
+                    if (head_is_tail) continue;
 
-                // If active unit is head & head was sleeping when tick wrapped to 0, re-run head immediately
-                if (head.seq_chain_started && active_k == 0u && ticks > 0u && local_step == 0u) {
-                    ScheduleGroup single{{ni}, false};
-                    process_group(single, chunk, false);
-                }
-            }
-        }
-
-        // Copy outputs from active serial tail unit back onto chain head before audio routing
-        for (uint32_t hi = 0; hi < nodes_.size(); ++hi) {
-            auto& head = nodes_[hi];
-            if (head.type_id != "MatrixSeq16x4" || head.seq_serial_next_idx < 0 || !head.seq_chain_started) continue;
-            bool is_tail = false;
-            for (const auto& other : nodes_) {
-                if (other.seq_serial_next_idx == static_cast<int32_t>(hi)) { is_tail = true; break; }
-            }
-            if (is_tail) continue;
-            uint32_t chain[8]{hi};
-            uint32_t chain_len = 1u;
-            int32_t cur = head.seq_serial_next_idx;
-            while (cur >= 0 && chain_len < 8u) {
-                chain[chain_len++] = static_cast<uint32_t>(cur);
-                cur = nodes_[static_cast<uint32_t>(cur)].seq_serial_next_idx;
-            }
-            const uint32_t active_k = head.seq_chain_cursor / 16u;
-            if (active_k > 0u && active_k < chain_len) {
-                const auto& src = nodes_[chain[active_k]];
-                for (size_t op = 0; op < 5 && op < src.output_buffers.size(); ++op) {
-                    head.output_buffers[op] = src.output_buffers[op];
-                }
-                if (head.output_buffers.size() >= 6 && chunk > 0) {
-                    head.output_buffers[5][(chunk - 1u) * MX_MAX_POLY_CHANNELS] = -1.0f;
-                    head.last_port_ch0[7] = -1.0f;
+                    uint32_t chain[8]{hi};
+                    uint32_t chain_len = 1u;
+                    int32_t cur = head.seq_serial_next_idx;
+                    while (cur >= 0 && chain_len < 8u) {
+                        const uint32_t cu = static_cast<uint32_t>(cur);
+                        bool seen = false;
+                        for (uint32_t j = 0; j < chain_len; ++j) {
+                            if (chain[j] == cu) { seen = true; break; }
+                        }
+                        if (seen) break;
+                        chain[chain_len++] = cu;
+                        cur = nodes_[cu].seq_serial_next_idx;
+                    }
+                    const uint32_t active_k = head.seq_chain_cursor / 16u;
+                    if (active_k > 0u && active_k < chain_len && chain[active_k] == ni) {
+                        for (size_t op = 0; op < 5 && op < node.output_buffers.size() && op < head.output_buffers.size(); ++op) {
+                            head.output_buffers[op] = node.output_buffers[op];
+                            head.prev_sample_outputs[op] = node.prev_sample_outputs[op];
+                        }
+                        for (size_t p = 2; p < 7 && p < node.last_port_ch0.size() && p < head.last_port_ch0.size(); ++p) {
+                            head.last_port_ch0[p] = node.last_port_ch0[p];
+                        }
+                        if (head.output_buffers.size() >= 6 && chunk > 0) {
+                            head.output_buffers[5][(chunk - 1u) * MX_MAX_POLY_CHANNELS] = -1.0f;
+                            head.last_port_ch0[7] = -1.0f;
+                        }
+                        break;
+                    }
                 }
             }
         }

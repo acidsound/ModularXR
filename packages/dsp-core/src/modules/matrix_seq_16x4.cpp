@@ -66,6 +66,7 @@ struct MatrixSeq16x4State {
     float notes_voct[16]{};
 
     uint32_t cur_step = 0u;
+    int32_t last_triggered_step = -1;
     int32_t forced_step = -1; // -1: free clock; -2: sleeping in serial chain; >=0: forced step
     int32_t prev_forced_step = -1;
     uint32_t ticks_since_consume = 0u;
@@ -85,6 +86,7 @@ struct MatrixSeq16x4State {
 
     void trigger_step(uint32_t step, float gate_dur_sec) {
         const uint32_t s = step & 15u;
+        last_triggered_step = static_cast<int32_t>(s);
         cur_pitch = notes_voct[s] + static_cast<float>(transpose_semi) / 12.0f;
 
         for (int r = 0; r < 3; ++r) {
@@ -134,6 +136,8 @@ void destroy_fn(void* inst) { delete static_cast<MatrixSeq16x4State*>(inst); }
 void reset_fn(void* inst) {
     auto* st = static_cast<MatrixSeq16x4State*>(inst);
     st->cur_step = 0u;
+    st->last_triggered_step = -1;
+    st->prev_forced_step = -1;
     st->ticks_since_consume = 0u;
     st->clk_trig.reset();
     st->rst_trig.reset();
@@ -216,7 +220,11 @@ void process_fn(
         outputs[2][base] = st->pulse_row[2].process(dt) ? (10.0f * st->accent_row[2]) : 0.0f;
         outputs[3][base] = st->gate_synth.process(dt) ? (10.0f * st->accent_row[3]) : 0.0f;
         outputs[4][base] = st->cur_pitch;
-        outputs[5][base] = (st->forced_step == -2) ? -1.0f : static_cast<float>((st->cur_step + 15u) & 15u);
+        outputs[5][base] = (st->forced_step == -2)
+            ? -1.0f
+            : (st->forced_step >= 0)
+                ? static_cast<float>(st->cur_step & 15u)
+                : (st->last_triggered_step >= 0 ? static_cast<float>(st->last_triggered_step) : -1.0f);
     }
 }
 

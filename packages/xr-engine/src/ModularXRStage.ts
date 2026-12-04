@@ -104,6 +104,9 @@ export interface StageCallbacks {
   onRequestOpenSdkDrawer?: () => void;
   onRequestOpenMxrDrawer?: () => void;
   onRequestShareScene?: (scene: MxrScene) => void;
+  onRequestConnectAgent?: (scene: MxrScene) => void;
+  onToggleAgentLock?: () => void;
+  onRequestUndoAgent?: () => void;
   onRequestPanic?: (scene: MxrScene) => void;
   onRequestHistoryStep?: (direction: 'undo' | 'redo') => boolean | undefined;
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
@@ -2183,6 +2186,10 @@ export class ModularXRStage {
     this.systemMenu3D.setAudioPlaying(playing);
   }
 
+  setAgentBridgeState(state: { connected: boolean; locked: boolean; peerCount: number; undoDepth: number }): void {
+    this.systemMenu3D.setAgentBridgeState(state);
+  }
+
   private applyStageBackdrop(mode: 'vr' | 'mr'): void {
     const skin = getStageSkin(this.activeSkinId);
     if (mode === 'mr') {
@@ -2866,6 +2873,23 @@ export class ModularXRStage {
               this.systemMenu3D.close();
               this.callbacks.onRequestShareScene?.(this.currentScene);
             }
+            break;
+          case 'open_agent':
+            this.systemMenu3D.openAgentMenu();
+            break;
+          case 'connect_agent':
+            if (this.renderer.xr.isPresenting) {
+              this.callbacks.onStatusReadout?.('EXIT XR TO COPY AGENT INVITE');
+            } else if (this.currentScene) {
+              this.systemMenu3D.close();
+              this.callbacks.onRequestConnectAgent?.(this.currentScene);
+            }
+            break;
+          case 'toggle_agent_lock':
+            this.callbacks.onToggleAgentLock?.();
+            break;
+          case 'undo_agent':
+            this.callbacks.onRequestUndoAgent?.();
             break;
           case 'broadcast_stage':
             this.callbacks.onStatusReadout?.('BROADCAST DIRECTOR: RESERVED FOR PHASE 4');

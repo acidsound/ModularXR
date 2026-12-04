@@ -236,9 +236,23 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
       'open_sdk',
       'open_mxr',
       'share_stage',
+      'open_agent',
       'broadcast_stage',
       'close'
     ]);
+
+    // Agent bridge submenu: CONNECT AGENT / AGENT LOCK / UNDO AGENT / BACK
+    sysMenu.setAgentBridgeState({ connected: true, locked: false, peerCount: 2, undoDepth: 3 });
+    sysMenu.openAgentMenu();
+    expect(sysMenu.currentView).toBe('agent');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.action).toBe('connect_agent');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.badge).toBe('COLLAB (2)');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.action).toBe('toggle_agent_lock');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.reserved).toBe(false);
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[2]!)?.action).toBe('undo_agent');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[2]!)?.label).toBe('UNDO AGENT (3)');
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('main');
     sysMenu.openLoadList([
       { id: 'saved_latest', label: 'LATEST JAM', badge: '12/02 07:30' },
       { id: 'saved_older', label: 'OLDER PATCH', badge: '12/01 22:10' }

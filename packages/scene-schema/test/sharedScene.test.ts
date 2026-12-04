@@ -48,4 +48,22 @@ describe('scene link validation', () => {
     await expect(readSharedSceneBytes(stream)).rejects.toBeInstanceOf(SharedSceneSizeError);
     expect(cancelled).toBe(true);
   });
+
+  it('validates optional sampleSource URIs and rejects unsafe schemes', () => {
+    const scene = createDefaultStudioStageScene();
+    const sampler = scene.modules.find((m) => m.typeId === 'OneshotSampler')!;
+    sampler.sampleSource = 'github:tidalcycles/Dirt-Samples/master#808bd:0';
+    expect(parseSharedScene(JSON.stringify(scene)).modules.find((m) => m.id === sampler.id)?.sampleSource)
+      .toBe('github:tidalcycles/Dirt-Samples/master#808bd:0');
+
+    sampler.sampleSource = 'builtin:kick';
+    expect(parseSharedScene(JSON.stringify(scene)).modules.find((m) => m.id === sampler.id)?.sampleSource)
+      .toBe('builtin:kick');
+
+    sampler.sampleSource = 'javascript:alert(1)';
+    expect(() => parseSharedScene(JSON.stringify(scene))).toThrow('Invalid module');
+
+    sampler.sampleSource = 'http://insecure.example/strudel.json';
+    expect(() => parseSharedScene(JSON.stringify(scene))).toThrow('Invalid module');
+  });
 });

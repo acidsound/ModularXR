@@ -28,7 +28,7 @@ import {
 } from '@modularxr/xr-engine';
 
 import { createSceneLink, loadSceneLink } from './shareScene.js';
-import { createLiveRoom, LiveRoom } from './liveRoom.js';
+import { createLiveRoom, getRemoteMcpUrl, LiveRoom } from './liveRoom.js';
 
 const BASE = import.meta.env.BASE_URL;
 const WORKLET_URL = `${BASE}audio-worklet/workletProcessor.js`;
@@ -75,8 +75,16 @@ let loadRequest: AbortController | undefined;
 let shareSnapshot: MxrScene | undefined;
 let room: LiveRoom | undefined;
 const roomCreate = document.getElementById('room-create') as HTMLButtonElement;
+const agentConnectBtn = document.getElementById('agent-connect') as HTMLButtonElement;
 const roomInvite = document.getElementById('room-invite') as HTMLButtonElement;
 const roomLeave = document.getElementById('room-leave') as HTMLButtonElement;
+const agentPanel = document.getElementById('agent-panel') as HTMLElement;
+const agentRoomBadge = document.getElementById('agent-room-badge') as HTMLElement;
+const agentCopyPromptBtn = document.getElementById('agent-copy-prompt') as HTMLButtonElement;
+const agentCopyMcpBtn = document.getElementById('agent-copy-mcp') as HTMLButtonElement;
+const agentCopyLocalBtn = document.getElementById('agent-copy-local') as HTMLButtonElement;
+const agentLockBtn = document.getElementById('agent-lock-btn') as HTMLButtonElement;
+const agentUndoBtn = document.getElementById('agent-undo-btn') as HTMLButtonElement;
 
 const strafeLeftBtn = document.getElementById('strafe-left-btn') as HTMLButtonElement;
 const ascendBtn = document.getElementById('ascend-btn') as HTMLButtonElement;
@@ -551,6 +559,9 @@ const stage = new ModularXRStage(canvas, {
     })();
   },
   onRequestShareScene: (sc) => { void openShareDrawer(sc); },
+  onRequestConnectAgent: (sc) => { void openShareDrawer(sc, true); },
+  onToggleAgentLock: () => { toggleAgentLock(); },
+  onRequestUndoAgent: () => { void triggerAgentUndo(); },
   onRequestPanic: (sc) => {
     host.panic(sc);
     hydrateSceneSamplers(sc);
@@ -753,7 +764,7 @@ document.getElementById('share-close')?.addEventListener('click', () => {
   menuBtn.focus();
 });
 
-async function openShareDrawer(sc: MxrScene): Promise<void> {
+async function openShareDrawer(sc: MxrScene, autoStartAgent = false): Promise<void> {
   shareRequest?.abort();
   const request = new AbortController();
   shareRequest = request;
@@ -761,6 +772,13 @@ async function openShareDrawer(sc: MxrScene): Promise<void> {
   closeDrawers(shareDrawer);
   shareDrawer.classList.remove('hidden');
   updateRoomButtons();
+  if (autoStartAgent && !room) {
+    shareUrl.value = '';
+    shareUrl.hidden = true;
+    shareCopy.disabled = true;
+    await startLiveRoomForShare(true);
+    return;
+  }
   shareUrl.value = '';
   shareUrl.hidden = true;
   shareCopy.disabled = true;
@@ -799,49 +817,151 @@ shareExport.addEventListener('click', () => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
-roomCreate.addEventListener('click', async () => {
+async function copyTextWithFallback(text: string, successMessage: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    shareStatus.textContent = successMessage;
+  } catch {
+    shareUrl.value = text;
+    shareUrl.hidden = false;
+    shareCopy.disabled = false;
+    shareUrl.focus();
+    shareUrl.select();
+    shareStatus.textContent = 'SELECTED. COPY FROM INPUT FIELD.';
+  }
+}
+
+function buildAgentPrompt(live: LiveRoom): string {
+  let mcpUrl = 'https://modularxr-edge-sync.appsoul.workers.dev/mcp';
+  try {
+    mcpUrl = getRemoteMcpUrl();
+  } catch {
+    // Fallback to production endpoint when running dev without VITE_EDGE_SYNC_URL
+  }
+  return [
+    `Attach to my ModularXR live room with attach_room using invite: ${live.inviteUrl.href}`,
+    `Room code: ${live.compactInviteCode}`,
+    `Remote MCP URL: ${mcpUrl}`,
+    'Inspect the current scene with get_scene_summary, then wait for my instructions.'
+  ].join('\n');
+}
+
+function buildLocalMcpConfig(live?: LiveRoom): string {
+  const env: Record<string, string> = {};
+  if (live) env.MXR_ROOM = live.compactInviteCode;
+  return JSON.stringify(
+    {
+      mcpServers: {
+        modularxr: {
+          command: 'npx',
+          args: ['-y', '@modularxr/mcp-server'],
+          ...(Object.keys(env).length > 0 ? { env } : {})
+        }
+      }
+    },
+    null,
+    2
+  );
+}
+
+async function startLiveRoomForShare(forAgent: boolean): Promise<void> {
   if (room || roomCreate.disabled) return;
   shareRequest?.abort();
   const request = new AbortController();
   shareRequest = request;
   roomCreate.disabled = true;
-  shareStatus.textContent = 'CREATING ROOM…';
+  agentConnectBtn.disabled = true;
+  shareStatus.textContent = forAgent ? 'STARTING AGENT ROOM…' : 'CREATING ROOM…';
   try {
     const invite = await createLiveRoom(structuredClone(scene), shareChallenge, request.signal);
     request.signal.throwIfAborted();
     history.replaceState(null, '', invite);
     connectRoom(invite);
-    shareStatus.textContent = 'ROOM CREATED. COPY INVITE TO SHARE.';
+    shareStatus.textContent = forAgent
+      ? 'AGENT ROOM READY. COPY PROMPT OR MCP URL.'
+      : 'ROOM CREATED. COPY INVITE TO SHARE.';
   } catch (cause) {
     if (!request.signal.aborted) shareStatus.textContent = cause instanceof Error ? cause.message : 'Could not create a room.';
   } finally {
     updateRoomButtons();
   }
-});
+}
 
-roomInvite.addEventListener('click', async () => {
+roomCreate.addEventListener('click', () => { void startLiveRoomForShare(false); });
+agentConnectBtn.addEventListener('click', () => { void startLiveRoomForShare(true); });
+
+roomInvite.addEventListener('click', () => {
   if (!room) return;
-  try {
-    await navigator.clipboard.writeText(room.inviteUrl.href);
-    shareStatus.textContent = 'INVITE COPIED';
-  } catch {
-    shareUrl.value = room.inviteUrl.href;
-    shareUrl.hidden = false;
-    shareCopy.disabled = false;
-    shareUrl.focus();
-    shareUrl.select();
-    shareStatus.textContent = 'SELECTED. COPY THE ROOM INVITE.';
-  }
+  void copyTextWithFallback(room.inviteUrl.href, 'INVITE COPIED');
 });
 
 roomLeave.addEventListener('click', () => leaveRoom(true));
 
+agentCopyPromptBtn.addEventListener('click', () => {
+  if (!room) return;
+  void copyTextWithFallback(buildAgentPrompt(room), 'AGENT PROMPT COPIED');
+});
+
+agentCopyMcpBtn.addEventListener('click', () => {
+  if (!room) return;
+  try {
+    void copyTextWithFallback(getRemoteMcpUrl(room.inviteUrl), 'MCP URL COPIED');
+  } catch {
+    void copyTextWithFallback('https://modularxr-edge-sync.appsoul.workers.dev/mcp', 'MCP URL COPIED');
+  }
+});
+
+agentCopyLocalBtn.addEventListener('click', () => {
+  void copyTextWithFallback(buildLocalMcpConfig(room), 'LOCAL MCP CONFIG COPIED');
+});
+
+function toggleAgentLock(): void {
+  if (!room) {
+    statusReadout.textContent = 'START A LIVE ROOM TO USE AGENT LOCK';
+    return;
+  }
+  const next = !room.agentLocked;
+  room.setAgentLocked(next);
+  statusReadout.textContent = next ? 'AGENT LOCK: ON (READ-ONLY)' : 'AGENT LOCK: OFF (WRITABLE)';
+  if (!shareDrawer.classList.contains('hidden')) shareStatus.textContent = statusReadout.textContent;
+}
+
+async function triggerAgentUndo(): Promise<void> {
+  if (!room || !room.canUndoAgent) return;
+  const ok = await room.undoAgentTurn();
+  if (!ok) {
+    statusReadout.textContent = 'AGENT UNDO FAILED';
+  }
+}
+
+agentLockBtn.addEventListener('click', () => toggleAgentLock());
+agentUndoBtn.addEventListener('click', () => { void triggerAgentUndo(); });
+
+function updateAgentUiState(): void {
+  const connected = !!room;
+  const locked = room?.agentLocked ?? false;
+  const peerCount = room?.peerCount ?? 1;
+  const undoDepth = room?.agentUndoDepth ?? 0;
+
+  agentPanel.hidden = !connected;
+  agentRoomBadge.textContent = `${peerCount > 1 ? `COLLAB (${peerCount})` : 'SOLO'} · ${locked ? 'LOCKED' : 'OPEN'}`;
+  agentRoomBadge.className = locked ? 'badge badge-info' : 'badge badge-ok';
+  agentLockBtn.textContent = locked ? 'AGENT LOCK: ON' : 'AGENT LOCK: OFF';
+  agentUndoBtn.textContent = undoDepth > 0 ? `UNDO AGENT (${undoDepth})` : 'UNDO AGENT';
+  agentUndoBtn.disabled = !(room?.canUndoAgent ?? false);
+
+  stage.setAgentBridgeState({ connected, locked, peerCount, undoDepth });
+  updateRoomHistoryButtons();
+}
+
 function updateRoomButtons(): void {
   roomCreate.hidden = !!room;
   roomCreate.disabled = false;
+  agentConnectBtn.hidden = !!room;
+  agentConnectBtn.disabled = false;
   roomInvite.hidden = !room;
   roomLeave.hidden = !room;
-  updateRoomHistoryButtons();
+  updateAgentUiState();
 }
 
 function updateRoomHistoryButtons(): void {
@@ -864,14 +984,25 @@ function leaveRoom(clearInvite: boolean): void {
 function connectRoom(invite: URL): void {
   leaveRoom(false);
   statusReadout.textContent = 'CONNECTING TO LIVE ROOM…';
-  room = new LiveRoom(invite, (nextScene, first) => {
-    applyRoomScene(nextScene, first);
-    updateRoomHistoryButtons();
-    if (first) statusReadout.textContent = 'LIVE ROOM CONNECTED';
-  }, (message) => {
-    leaveRoom(false);
-    statusReadout.textContent = message;
-    if (!shareDrawer.classList.contains('hidden')) shareStatus.textContent = message;
+  room = new LiveRoom(invite, {
+    onScene: (nextScene, first) => {
+      applyRoomScene(nextScene, first);
+      updateRoomHistoryButtons();
+      if (first) statusReadout.textContent = 'LIVE ROOM CONNECTED';
+    },
+    onAgentControl: () => {
+      updateAgentUiState();
+    },
+    onAgentEdit: (meta) => {
+      const msg = `${meta.agentName}: ${meta.summary}`;
+      statusReadout.textContent = msg;
+      if (!shareDrawer.classList.contains('hidden')) shareStatus.textContent = msg;
+    },
+    onEnd: (message) => {
+      leaveRoom(false);
+      statusReadout.textContent = message;
+      if (!shareDrawer.classList.contains('hidden')) shareStatus.textContent = message;
+    }
   });
   updateRoomButtons();
 }
@@ -898,6 +1029,7 @@ function applyRoomScene(nextScene: MxrScene, first: boolean): void {
     stage.loadScene(nextScene, first);
     scene = nextScene;
     host.loadScene(scene);
+    hydrateSceneSamplers(scene);
     return;
   }
   const nodes = new Map(scene.modules.map((node) => [node.id, node]));

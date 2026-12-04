@@ -3,12 +3,88 @@ import * as Y from 'yjs';
 
 export const LOCAL_SCENE_ORIGIN = Symbol('local scene edit');
 export const LIVE_PARAM_ORIGIN = Symbol('live param edit');
+export const AGENT_CONTROL_ORIGIN = Symbol('agent control edit');
+export const AGENT_SERVER_ORIGIN = Symbol('agent server edit');
+
+export interface RoomAgentEditMeta {
+  seq: number;
+  agentName: string;
+  summary: string;
+  timestamp: number;
+  kind: 'apply' | 'replace' | 'undo';
+}
+
+export interface RoomAgentControlState {
+  locked: boolean;
+  peerCount: number;
+  agentUndoDepth: number;
+  lastAgentEdit?: RoomAgentEditMeta;
+}
 
 export function createRoomHistory(doc: Y.Doc): Y.UndoManager {
-  return new Y.UndoManager([...doc.share.values()], {
+  const agentControl = doc.share.get('agentControl');
+  const roots = [...doc.share.values()].filter((root) => root !== agentControl);
+  return new Y.UndoManager(roots, {
     trackedOrigins: new Set([LOCAL_SCENE_ORIGIN, LIVE_PARAM_ORIGIN]),
     captureTimeout: 1000
   });
+}
+
+export function readAgentControl(doc: Y.Doc): RoomAgentControlState {
+  const map = doc.getMap<unknown>('agentControl');
+  const locked = map.get('locked') === true;
+  const rawPeers = map.get('peerCount');
+  const peerCount = typeof rawPeers === 'number' && Number.isInteger(rawPeers) && rawPeers >= 0 ? rawPeers : 1;
+  const rawDepth = map.get('agentUndoDepth');
+  const agentUndoDepth = typeof rawDepth === 'number' && Number.isInteger(rawDepth) && rawDepth >= 0 ? rawDepth : 0;
+  const rawLast = map.get('lastAgentEdit');
+  let lastAgentEdit: RoomAgentEditMeta | undefined;
+  if (rawLast && typeof rawLast === 'object' && !Array.isArray(rawLast)) {
+    const rec = rawLast as Record<string, unknown>;
+    if (
+      typeof rec.seq === 'number' &&
+      typeof rec.agentName === 'string' &&
+      typeof rec.summary === 'string' &&
+      typeof rec.timestamp === 'number' &&
+      (rec.kind === 'apply' || rec.kind === 'replace' || rec.kind === 'undo')
+    ) {
+      lastAgentEdit = {
+        seq: rec.seq,
+        agentName: rec.agentName,
+        summary: rec.summary,
+        timestamp: rec.timestamp,
+        kind: rec.kind
+      };
+    }
+  }
+  return {
+    locked,
+    peerCount,
+    agentUndoDepth,
+    ...(lastAgentEdit ? { lastAgentEdit } : {})
+  };
+}
+
+export function writeAgentLock(doc: Y.Doc, locked: boolean): void {
+  const map = doc.getMap<unknown>('agentControl');
+  if (map.get('locked') === locked) return;
+  doc.transact(() => {
+    map.set('locked', locked);
+  }, AGENT_CONTROL_ORIGIN);
+}
+
+export function writeAgentRoomMeta(
+  doc: Y.Doc,
+  patch: Partial<RoomAgentControlState>,
+  origin: unknown = AGENT_SERVER_ORIGIN
+): void {
+  const map = doc.getMap<unknown>('agentControl');
+  doc.transact(() => {
+    if (patch.locked !== undefined) map.set('locked', patch.locked);
+    if (patch.peerCount !== undefined) map.set('peerCount', Math.max(0, Math.floor(patch.peerCount)));
+    if (patch.agentUndoDepth !== undefined) map.set('agentUndoDepth', Math.max(0, Math.floor(patch.agentUndoDepth)));
+    if (patch.lastAgentEdit !== undefined) map.set('lastAgentEdit', { ...patch.lastAgentEdit });
+  }, origin);
 }
 
 /**
@@ -133,7 +209,12 @@ function moduleColors(modules: readonly MxrModuleNode[] | undefined): KeyedField
 }
 
 /** Publish the difference between two local scene states without overwriting unrelated remote edits. */
-export function writeSceneChanges(doc: Y.Doc, before: MxrScene | undefined, after: MxrScene): void {
+export function writeSceneChanges(
+  doc: Y.Doc,
+  before: MxrScene | undefined,
+  after: MxrScene,
+  origin: unknown = LOCAL_SCENE_ORIGIN
+): void {
   doc.transact(() => {
     setChangedFields(doc.getMap('meta'), stageFields(before), stageFields(after));
     setChangedFields(doc.getMap('order'), orderedIds(before), orderedIds(after));
@@ -152,7 +233,7 @@ export function writeSceneChanges(doc: Y.Doc, before: MxrScene | undefined, afte
     }
     setChangedFields(doc.getMap('collections'),
       { hasRacks: before?.racks !== undefined }, { hasRacks: after.racks !== undefined });
-  }, LOCAL_SCENE_ORIGIN);
+  }, origin);
 }
 
 function namedRecords(doc: Y.Doc, name: string): Array<{ id: string; fields: Fields }> {

@@ -1,4 +1,5 @@
 import {
+  AGENT_CONTROL_ORIGIN,
   applyRoomUpdate,
   createRoomDocument,
   createRoomHistory,
@@ -8,6 +9,7 @@ import {
   LOCAL_SCENE_ORIGIN,
   MAX_ROOM_STATE_BYTES,
   MAX_ROOM_UPDATE_BYTES,
+  readAgentControl,
   readRoomScene,
   ROOM_CREATE_ACTION,
   ROOM_ID,
@@ -15,8 +17,11 @@ import {
   ROOM_KEY_PROTOCOL_PREFIX,
   ROOM_PROTOCOL,
   roomUpdateFrame,
+  writeAgentLock,
   writeLiveParam,
-  writeSceneChanges
+  writeSceneChanges,
+  type RoomAgentControlState,
+  type RoomAgentEditMeta
 } from '@modularxr/net-sync';
 import { MAX_SHARED_SCENE_BYTES, parseSharedScene, type MxrScene } from '@modularxr/scene-schema';
 import { apiUrl, getTurnstileToken } from './shareScene.js';
@@ -26,7 +31,15 @@ interface Invite {
   key: string;
 }
 
+export interface LiveRoomCallbacks {
+  onScene: (scene: MxrScene, first: boolean) => void;
+  onEnd: (message: string) => void;
+  onAgentControl?: (state: RoomAgentControlState) => void;
+  onAgentEdit?: (meta: RoomAgentEditMeta) => void;
+}
+
 const LIVE_PARAM_FLUSH_INTERVAL_MS = 50;
+const MAX_SOLO_TIMELINE = 50;
 
 export function readRoomInvite(hash: string): Invite {
   const [roomId, key, extra] = hash.replace(/^#room=/, '').split('.');
@@ -34,6 +47,15 @@ export function readRoomInvite(hash: string): Invite {
     throw new Error('Invalid live room invitation.');
   }
   return { roomId, key };
+}
+
+export function getRemoteMcpUrl(pinnedInvite?: URL): string {
+  const url = apiUrl('/mcp');
+  if (pinnedInvite) {
+    const { roomId, key } = readRoomInvite(pinnedInvite.hash);
+    url.searchParams.set('room', `${roomId}.${key}`);
+  }
+  return url.href;
 }
 
 export async function createLiveRoom(scene: MxrScene, challenge: HTMLElement, signal: AbortSignal): Promise<URL> {
@@ -64,6 +86,8 @@ export async function createLiveRoom(scene: MxrScene, challenge: HTMLElement, si
 
 export class LiveRoom {
   private readonly socket: WebSocket;
+  private readonly roomId: string;
+  private readonly roomKey: string;
   private doc: ReturnType<typeof createRoomDocument> | undefined;
   private history: ReturnType<typeof createRoomHistory> | undefined;
   private previous: MxrScene | undefined;
@@ -73,12 +97,18 @@ export class LiveRoom {
   private liveParamTimer: number | undefined;
   private lastLiveFlushMs = 0;
 
+  private agentControl: RoomAgentControlState = { locked: false, peerCount: 1, agentUndoDepth: 0 };
+  private lastSeenAgentSeq = 0;
+  private readonly soloTimeline: Array<'local' | 'agent'> = [];
+  private undoInFlight = false;
+
   constructor(
     readonly inviteUrl: URL,
-    private readonly onScene: (scene: MxrScene, first: boolean) => void,
-    onEnd: (message: string) => void
+    private readonly callbacks: LiveRoomCallbacks
   ) {
     const { roomId, key } = readRoomInvite(inviteUrl.hash);
+    this.roomId = roomId;
+    this.roomKey = key;
     const ws = apiUrl(`/api/rooms/${roomId}/ws`);
     ws.protocol = ws.protocol === 'https:' ? 'wss:' : 'ws:';
     this.socket = new WebSocket(ws, [ROOM_PROTOCOL, ROOM_KEY_PROTOCOL_PREFIX + key]);
@@ -86,7 +116,7 @@ export class LiveRoom {
     this.connectTimer = window.setTimeout(() => {
       if (this.doc || this.closed) return;
       this.close();
-      onEnd('ROOM CONNECTION TIMED OUT');
+      callbacks.onEnd('ROOM CONNECTION TIMED OUT');
     }, 12000);
 
     this.socket.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -105,12 +135,19 @@ export class LiveRoom {
           this.history = createRoomHistory(this.doc);
           window.clearTimeout(this.connectTimer);
           this.doc.on('update', (change: Uint8Array, origin: unknown) => {
-            if ((origin !== LOCAL_SCENE_ORIGIN && origin !== LIVE_PARAM_ORIGIN && origin !== this.history) ||
-                this.socket.readyState !== WebSocket.OPEN) return;
+            if (
+              (origin !== LOCAL_SCENE_ORIGIN &&
+                origin !== LIVE_PARAM_ORIGIN &&
+                origin !== AGENT_CONTROL_ORIGIN &&
+                origin !== this.history) ||
+              this.socket.readyState !== WebSocket.OPEN
+            ) {
+              return;
+            }
             const frame = roomUpdateFrame(change);
             if (frame.byteLength > MAX_ROOM_UPDATE_BYTES) {
               this.close();
-              onEnd('ROOM UPDATE TOO LARGE. REOPEN THE INVITE TO REJOIN.');
+              this.callbacks.onEnd('ROOM UPDATE TOO LARGE. REOPEN THE INVITE TO REJOIN.');
             } else {
               this.socket.send(frame.slice().buffer);
             }
@@ -119,12 +156,27 @@ export class LiveRoom {
           if (kind !== 'update') throw new Error('Unexpected room snapshot.');
           applyRoomUpdate(this.doc!, update);
         }
+
+        const nextControl = readAgentControl(this.doc!);
+        const meta = nextControl.lastAgentEdit;
+        if (first) {
+          if (meta) this.lastSeenAgentSeq = meta.seq;
+        } else if (meta && meta.seq > this.lastSeenAgentSeq) {
+          this.lastSeenAgentSeq = meta.seq;
+          if (meta.kind === 'apply' || meta.kind === 'replace') {
+            this.pushSoloTimeline('agent');
+          }
+          this.callbacks.onAgentEdit?.(meta);
+        }
+        this.agentControl = nextControl;
+        this.callbacks.onAgentControl?.(nextControl);
+
         const scene = readRoomScene(this.doc!);
         this.previous = structuredClone(scene);
-        this.onScene(scene, first);
+        this.callbacks.onScene(scene, first);
       } catch {
         this.close();
-        onEnd('ROOM SYNC FAILED. REOPEN THE INVITE TO REJOIN.');
+        this.callbacks.onEnd('ROOM SYNC FAILED. REOPEN THE INVITE TO REJOIN.');
       }
     });
 
@@ -132,9 +184,71 @@ export class LiveRoom {
       if (this.closed) return;
       const wasConnected = !!this.doc;
       this.close();
-      onEnd(event.code === 4001 ? 'LIVE ROOM EXPIRED' :
+      this.callbacks.onEnd(event.code === 4001 ? 'LIVE ROOM EXPIRED' :
         wasConnected ? 'ROOM DISCONNECTED. REOPEN THE INVITE TO REJOIN.' : 'ROOM UNAVAILABLE OR FULL');
     });
+  }
+
+  private pushSoloTimeline(actor: 'local' | 'agent'): void {
+    this.soloTimeline.push(actor);
+    if (this.soloTimeline.length > MAX_SOLO_TIMELINE) {
+      this.soloTimeline.shift();
+    }
+  }
+
+  get compactInviteCode(): string {
+    return `${this.roomId}.${this.roomKey}`;
+  }
+
+  get agentLocked(): boolean {
+    return this.agentControl.locked;
+  }
+
+  get peerCount(): number {
+    return Math.max(1, this.agentControl.peerCount);
+  }
+
+  get isSoloRoom(): boolean {
+    return this.peerCount <= 1;
+  }
+
+  get agentUndoDepth(): number {
+    return this.agentControl.agentUndoDepth;
+  }
+
+  get canUndoAgent(): boolean {
+    return this.agentControl.agentUndoDepth > 0 && !this.undoInFlight && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  setAgentLocked(locked: boolean): void {
+    if (!this.doc || this.socket.readyState !== WebSocket.OPEN) return;
+    writeAgentLock(this.doc, locked);
+    this.agentControl = readAgentControl(this.doc);
+    this.callbacks.onAgentControl?.(this.agentControl);
+  }
+
+  async undoAgentTurn(): Promise<boolean> {
+    if (!this.canUndoAgent) return false;
+    this.undoInFlight = true;
+    this.callbacks.onAgentControl?.(this.agentControl);
+    try {
+      const endpoint = apiUrl(`/api/rooms/${this.roomId}/agent`);
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.roomKey}`
+        },
+        body: JSON.stringify({ action: 'undo', agentName: 'HOST', bypassLock: true }),
+        signal: AbortSignal.timeout(10000)
+      });
+      return response.ok;
+    } catch {
+      return false;
+    } finally {
+      this.undoInFlight = false;
+      this.callbacks.onAgentControl?.(this.agentControl);
+    }
   }
 
   /**
@@ -183,20 +297,39 @@ export class LiveRoom {
     parseSharedScene(JSON.stringify(next));
     writeSceneChanges(this.doc, this.previous, next);
     this.history?.stopCapturing();
+    this.pushSoloTimeline('local');
     this.previous = structuredClone(next);
   }
 
-  get canUndo(): boolean { return this.history?.canUndo() ?? false; }
+  get canUndo(): boolean {
+    const localCan = this.history?.canUndo() ?? false;
+    return this.isSoloRoom ? (localCan || this.canUndoAgent) : localCan;
+  }
 
   get canRedo(): boolean { return this.history?.canRedo() ?? false; }
 
   stepHistory(direction: 'undo' | 'redo'): boolean {
-    if (!this.doc || !this.history || this.socket.readyState !== WebSocket.OPEN || !this.history[direction]()) return false;
+    if (!this.doc || !this.history || this.socket.readyState !== WebSocket.OPEN) return false;
+
+    if (direction === 'undo' && this.isSoloRoom) {
+      const top = this.soloTimeline[this.soloTimeline.length - 1];
+      const shouldUndoAgent =
+        (top === 'agent' && this.canUndoAgent) ||
+        (!this.history.canUndo() && this.canUndoAgent);
+      if (shouldUndoAgent) {
+        if (top === 'agent') this.soloTimeline.pop();
+        void this.undoAgentTurn();
+        return true;
+      }
+      if (top === 'local') this.soloTimeline.pop();
+    }
+
+    if (!this.history[direction]()) return false;
     const doc = this.doc;
     if (!doc) return false;
     const scene = readRoomScene(doc);
     this.previous = structuredClone(scene);
-    this.onScene(scene, false);
+    this.callbacks.onScene(scene, false);
     return true;
   }
 

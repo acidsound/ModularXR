@@ -1,9 +1,11 @@
 import { MODULE_CATALOG } from './catalog.js';
+import { parseSampleSourceUri } from './sampleSources.js';
 import { STAGE_SKINS } from './skins.js';
 import { validateMxrScene, type MxrScene } from './index.js';
 
 export const MAX_SHARED_SCENE_BYTES = 512 * 1024;
-export const INLINE_SCENE_CHARS = 3072;
+export const INLINE_SCENE_CHARS = 12288;
+export const MAX_SAMPLE_SOURCE_CHARS = 256;
 export const SHORT_SCENE_ID = /^[0-9A-Za-z]{10}$/;
 export const TURNSTILE_SCENE_ACTION = 'share_scene';
 
@@ -35,6 +37,17 @@ function color(value: unknown): boolean {
 
 function optionalId(value: unknown): boolean {
   return value == null || id(value);
+}
+
+function optionalSampleSource(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_SAMPLE_SOURCE_CHARS) return false;
+  try {
+    parseSampleSourceUri(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function parseSharedScene(json: string): MxrScene {
@@ -76,6 +89,7 @@ export function parseSharedScene(json: string): MxrScene {
         (module.rotation !== undefined && !vec3(module.rotation)) || !normalized(module.params) ||
         !optionalId(module.rackId) || (module.slotX !== undefined && !finite(module.slotX)) ||
         !optionalId(module.seqSerialNextId) || !optionalId(module.seqParallelSyncId) ||
+        !optionalSampleSource(module.sampleSource) ||
         (module.controlColors !== undefined && (!record(module.controlColors) ||
           !Object.values(module.controlColors).every(color))) ||
         (module.seqCells !== undefined && (!Array.isArray(module.seqCells) ||

@@ -154,8 +154,24 @@ process = *(drive) : ma.tanh : fi.lowpass(2, tone);</textarea>
       </div>
       <div class="sdk-actions">
         <button id="room-create" class="btn" type="button">CREATE LIVE ROOM</button>
+        <button id="agent-connect" class="btn btn-primary" type="button">CONNECT AGENT</button>
         <button id="room-invite" class="btn" type="button" hidden>COPY INVITE</button>
         <button id="room-leave" class="btn" type="button" hidden>LEAVE ROOM</button>
+      </div>
+      <div id="agent-panel" class="agent-panel" hidden>
+        <div class="drawer-hdr">
+          <span>AGENT BRIDGE</span>
+          <span id="agent-room-badge" class="badge badge-ok">SOLO · OPEN</span>
+        </div>
+        <div class="sdk-actions">
+          <button id="agent-copy-prompt" class="btn btn-primary" type="button">COPY AGENT PROMPT</button>
+          <button id="agent-copy-mcp" class="btn" type="button">COPY MCP URL</button>
+        </div>
+        <div class="sdk-actions">
+          <button id="agent-copy-local" class="btn" type="button">COPY LOCAL CONFIG</button>
+          <button id="agent-lock-btn" class="btn" type="button">AGENT LOCK: OFF</button>
+          <button id="agent-undo-btn" class="btn" type="button" disabled>UNDO AGENT</button>
+        </div>
       </div>
       <div id="share-status" class="status-line" role="status"></div>
     </aside>

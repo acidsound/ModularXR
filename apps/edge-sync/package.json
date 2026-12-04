@@ -4,16 +4,19 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@modularxr/agent-core": "workspace:*",
     "@modularxr/scene-schema": "workspace:*",
     "@modularxr/net-sync": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
     "typescript": "^5.7.2",
+    "vitest": "^3.0.4",
     "wrangler": "^4.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   }

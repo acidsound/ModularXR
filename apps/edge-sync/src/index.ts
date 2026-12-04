@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
-import { ROOM_CREATE_ACTION, ROOM_ID } from '@modularxr/net-sync';
+import type { PatchOp } from '@modularxr/agent-core';
+import { ROOM_CREATE_ACTION, ROOM_ID, ROOM_KEY } from '@modularxr/net-sync';
 import {
   MAX_SHARED_SCENE_BYTES,
   SHORT_SCENE_ID,
@@ -8,8 +9,11 @@ import {
   parseSharedScene,
   readSharedSceneBytes
 } from '@modularxr/scene-schema';
+import { AgentSession } from './agentSession.js';
+import { handleMcpRequest, type McpRoomBackend, type McpSessionStore } from './mcpHandler.js';
 import { RoomCoordinator } from './roomCoordinator.js';
 
+export { AgentSession } from './agentSession.js';
 export { RoomCoordinator } from './roomCoordinator.js';
 
 interface Env {
@@ -24,8 +28,10 @@ interface Env {
   SCENE_READ_RATE: RateLimit;
   ROOM_IDLE_MS: string;
   ROOMS: DurableObjectNamespace<RoomCoordinator>;
+  AGENT_SESSIONS: DurableObjectNamespace<AgentSession>;
   ROOM_CREATE_RATE: RateLimit;
   ROOM_JOIN_RATE: RateLimit;
+  ROOM_AGENT_RATE: RateLimit;
 }
 
 const SCENE_MEDIA_TYPE = 'application/vnd.modularxr.scene+json';
@@ -60,18 +66,127 @@ function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function buildMcpBackends(env: Env): { sessions: McpSessionStore; rooms: McpRoomBackend } {
+  const sessions: McpSessionStore = {
+    async attach(sessionId, roomId, key, agentName) {
+      await env.AGENT_SESSIONS.get(env.AGENT_SESSIONS.idFromName(sessionId)).attach(roomId, key, agentName);
+    },
+    async read(sessionId) {
+      return env.AGENT_SESSIONS.get(env.AGENT_SESSIONS.idFromName(sessionId)).read();
+    },
+    async clear(sessionId) {
+      await env.AGENT_SESSIONS.get(env.AGENT_SESSIONS.idFromName(sessionId)).clear();
+    }
+  };
+  const rooms: McpRoomBackend = {
+    getAgentSnapshot: (roomId, key) => env.ROOMS.get(env.ROOMS.idFromName(roomId)).getAgentSnapshot(key),
+    applyAgentPatch: (roomId, key, ops, agentName, customSummary) =>
+      env.ROOMS.get(env.ROOMS.idFromName(roomId)).applyAgentPatch(key, ops, agentName, customSummary),
+    replaceAgentScene: (roomId, key, sceneJson, agentName, summary) =>
+      env.ROOMS.get(env.ROOMS.idFromName(roomId)).replaceAgentScene(key, sceneJson, agentName, summary),
+    undoAgentTurn: (roomId, key, agentName, bypassLock) =>
+      env.ROOMS.get(env.ROOMS.idFromName(roomId)).undoAgentTurn(key, agentName, bypassLock)
+  };
+  return { sessions, rooms };
+}
+
+async function handleAgentRoomApi(request: Request, env: Env, web: URL, roomId: string, ip: string): Promise<Response> {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Max-Age': '600'
+      }
+    });
+  }
+  if (request.method !== 'POST') return error('Method not allowed.', 405);
+  if (!(await env.ROOM_AGENT_RATE.limit({ key: ip })).success) {
+    return error('Too many agent requests. Try again shortly.', 429);
+  }
+
+  const authHeader = request.headers.get('Authorization') ?? '';
+  const key = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!ROOM_KEY.test(key)) return error('Room not available.', 404);
+
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return error('Invalid JSON body.', 400);
+  }
+
+  const room = env.ROOMS.get(env.ROOMS.idFromName(roomId));
+  const action = payload.action;
+  const agentName = typeof payload.agentName === 'string' ? payload.agentName : 'AGENT';
+
+  if (action === 'read') {
+    const res = await room.getAgentSnapshot(key);
+    if (!res.ok) return error(res.error, res.status);
+    return Response.json(res, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (action === 'apply') {
+    if (!Array.isArray(payload.ops)) return error('ops must be an array.', 400);
+    const summary = typeof payload.summary === 'string' ? payload.summary : undefined;
+    const res = await room.applyAgentPatch(key, payload.ops as PatchOp[], agentName, summary);
+    if (!res.ok) return Response.json({ error: res.error, code: res.code }, { status: res.status, headers: { 'Cache-Control': 'no-store' } });
+    return Response.json(res, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (action === 'replace') {
+    const sceneJson = typeof payload.sceneJson === 'string'
+      ? payload.sceneJson
+      : payload.scene && typeof payload.scene === 'object'
+        ? JSON.stringify(payload.scene)
+        : '';
+    if (!sceneJson) return error('Missing scene payload.', 400);
+    const summary = typeof payload.summary === 'string' ? payload.summary : 'NEW SCENE';
+    const res = await room.replaceAgentScene(key, sceneJson, agentName, summary);
+    if (!res.ok) return Response.json({ error: res.error, code: res.code }, { status: res.status, headers: { 'Cache-Control': 'no-store' } });
+    return Response.json(res, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (action === 'undo') {
+    // Only the verified ModularXR web/XR UI origin may undo while AGENT LOCK is active
+    const bypassLock = payload.bypassLock === true && request.headers.get('Origin') === web.origin;
+    const res = await room.undoAgentTurn(key, agentName, bypassLock);
+    if (!res.ok) return Response.json({ error: res.error, code: res.code }, { status: res.status, headers: { 'Cache-Control': 'no-store' } });
+    return Response.json(res, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+  return error('Unsupported agent action.', 400);
+}
+
 async function route(request: Request, env: Env, web: URL): Promise<Response> {
   const { pathname } = new URL(request.url);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+
+  // Remote Streamable-HTTP MCP endpoint (handles its own open CORS for MCP clients)
+  if (pathname === '/mcp') {
+    if (request.method === 'POST' && !(await env.ROOM_AGENT_RATE.limit({ key: ip })).success) {
+      return Response.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Too many MCP requests.' } },
+        { status: 429, headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } }
+      );
+    }
+    const { sessions, rooms } = buildMcpBackends(env);
+    return handleMcpRequest(request, { webSceneUrl: env.WEB_SCENE_URL, sessions, rooms });
+  }
+
   const isUpload = pathname === '/api/scenes';
   const createRoom = pathname === '/api/rooms';
   const roomId = pathname.startsWith('/api/rooms/') && pathname.endsWith('/ws') ? pathname.slice(11, -3) : '';
   const joinRoom = ROOM_ID.test(roomId);
+  const agentRoomId = pathname.startsWith('/api/rooms/') && pathname.endsWith('/agent') ? pathname.slice(11, -6) : '';
+  const isAgentRoomApi = ROOM_ID.test(agentRoomId);
   const id = pathname.startsWith('/api/scenes/') ? pathname.slice('/api/scenes/'.length) : '';
   const isRead = SHORT_SCENE_ID.test(id);
-  if (!isUpload && !isRead && !createRoom && !joinRoom) return error('Not found.', 404);
+  if (!isUpload && !isRead && !createRoom && !joinRoom && !isAgentRoomApi) return error('Not found.', 404);
   const origin = request.headers.get('Origin');
   if (origin && origin !== web.origin) return error('Origin not allowed.', 403);
-  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (isAgentRoomApi) {
+    return handleAgentRoomApi(request, env, web, agentRoomId, ip);
+  }
   if (joinRoom) {
     if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return error('WebSocket upgrade required.', 426);
@@ -134,7 +249,8 @@ export default {
     const web = new URL(env.WEB_SCENE_URL);
     try {
       const response = await route(request, env, web);
-      return response.status === 101 ? response : cors(response, request, web.origin);
+      if (response.status === 101 || new URL(request.url).pathname === '/mcp') return response;
+      return cors(response, request, web.origin);
     } catch {
       return cors(error('Shared scene service unavailable. Try again shortly.', 503), request, web.origin);
     }

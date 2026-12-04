@@ -1,7 +1,20 @@
 import { createDefaultStudioStageScene, createDefaultWave1Scene } from '@modularxr/scene-schema';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { createRoomHistory, decodeRoomFrame, LIVE_PARAM_ORIGIN, LOCAL_SCENE_ORIGIN, readRoomScene, roomSnapshotFrame, writeLiveParam, writeSceneChanges } from '../src/index.js';
+import {
+  AGENT_CONTROL_ORIGIN,
+  createRoomHistory,
+  decodeRoomFrame,
+  LIVE_PARAM_ORIGIN,
+  LOCAL_SCENE_ORIGIN,
+  readAgentControl,
+  readRoomScene,
+  roomSnapshotFrame,
+  writeAgentLock,
+  writeAgentRoomMeta,
+  writeLiveParam,
+  writeSceneChanges
+} from '../src/index.js';
 
 function peers(scene = createDefaultStudioStageScene()) {
   const first = new Y.Doc();
@@ -156,6 +169,44 @@ describe('Yjs scene binding', () => {
     expect(history.undo()).toBeTruthy();
     exchange(first, second);
     expect(readRoomScene(second).modules.find((m) => m.id === 'clk_1')!.params.swing).toBe(originalSwing);
+    history.destroy();
+  });
+
+  it('syncs agentControl state independently of readRoomScene and local UndoManager', () => {
+    const { first, second, scene } = peers();
+    const history = createRoomHistory(first);
+    const origins: unknown[] = [];
+    first.on('update', (_u: Uint8Array, origin: unknown) => origins.push(origin));
+
+    writeAgentLock(first, true);
+    writeAgentRoomMeta(first, {
+      peerCount: 2,
+      agentUndoDepth: 3,
+      lastAgentEdit: {
+        seq: 1,
+        agentName: 'CLAUDE',
+        summary: '+WavetableVCO, +2 CABLES',
+        timestamp: 1700000000000,
+        kind: 'apply'
+      }
+    });
+    exchange(first, second);
+
+    expect(origins[0]).toBe(AGENT_CONTROL_ORIGIN);
+    expect(history.canUndo()).toBe(false);
+    expect(readRoomScene(second)).toEqual(scene);
+    expect(readAgentControl(second)).toEqual({
+      locked: true,
+      peerCount: 2,
+      agentUndoDepth: 3,
+      lastAgentEdit: {
+        seq: 1,
+        agentName: 'CLAUDE',
+        summary: '+WavetableVCO, +2 CABLES',
+        timestamp: 1700000000000,
+        kind: 'apply'
+      }
+    });
     history.destroy();
   });
 });

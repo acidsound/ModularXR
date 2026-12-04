@@ -33,6 +33,10 @@ export type StageSystemAction =
   | 'open_sdk'
   | 'open_mxr'
   | 'share_stage'
+  | 'open_agent'
+  | 'connect_agent'
+  | 'toggle_agent_lock'
+  | 'undo_agent'
   | 'broadcast_stage'
   | 'close'
   | 'back';
@@ -45,7 +49,15 @@ export type StageSystemMenuView =
   | 'tutorial_chapter'
   | 'live_sets'
   | 'camera'
-  | 'settings';
+  | 'settings'
+  | 'agent';
+
+export interface AgentBridgeUiState {
+  connected: boolean;
+  locked: boolean;
+  peerCount: number;
+  undoDepth: number;
+}
 
 export interface SavedSceneSlotSummary {
   id: string;
@@ -91,9 +103,17 @@ function buildMainItems(
   xrMode: 'vr' | 'mr',
   skinId: StageSkinId,
   cableMode: CableVisibilityMode,
-  moveRotationLock: boolean
+  moveRotationLock: boolean,
+  agentState: AgentBridgeUiState
 ): MenuItemSpec[] {
   const skin = getStageSkin(skinId);
+  const agentBadge = agentState.connected
+    ? agentState.locked
+      ? 'LOCKED'
+      : agentState.peerCount > 1
+        ? `COLLAB (${agentState.peerCount})`
+        : 'LIVE'
+    : 'MCP';
   return [
     { id: 'save', action: 'save_scene', label: 'SAVE SCENE', badge: 'LOCAL / .MXR', accent: '#2ED573' },
     { id: 'load', action: 'open_load', label: 'LOAD SCENE', badge: 'SLOTS / PRESETS', accent: '#38E8DF' },
@@ -146,6 +166,13 @@ function buildMainItems(
     { id: 'sdk', action: 'open_sdk', label: 'SDK / FAUST', badge: '.WASM / .DSP', accent: '#FFA502' },
     { id: 'mxr', action: 'open_mxr', label: '.MXR JSON', badge: 'IMPORT / EXPORT', accent: '#E2E8F0' },
     { id: 'share', action: 'share_stage', label: 'SHARE STAGE', badge: 'LINK', accent: '#00C8FF' },
+    {
+      id: 'agent_bridge',
+      action: 'open_agent',
+      label: 'AGENT BRIDGE ▸',
+      badge: agentBadge,
+      accent: agentState.connected ? (agentState.locked ? '#FFA502' : '#2ED573') : '#38E8DF'
+    },
     { id: 'broadcast', action: 'broadcast_stage', label: 'BROADCAST DIRECTOR', badge: 'PHASE 4', accent: '#64748B', reserved: true },
     { id: 'close', action: 'close', label: 'CLOSE', accent: '#475569' }
   ];
@@ -205,6 +232,7 @@ export class StageSystemMenu3D {
   private swatchHex = '#00C8FF';
   private swatchLabel = 'SKY CYAN';
   private performLock = false;
+  private agentState: AgentBridgeUiState = { connected: false, locked: false, peerCount: 1, undoDepth: 0 };
 
   private readonly headerCanvas: HTMLCanvasElement | null;
   private readonly headerTex: THREE.CanvasTexture | null;
@@ -225,7 +253,7 @@ export class StageSystemMenu3D {
         depthWrite: false
       })
     );
-    backPlate.position.set(0, -0.092, -0.003);
+    backPlate.position.set(0, -0.095, -0.003);
     backPlate.renderOrder = 40;
     this.group.add(backPlate);
 
@@ -250,10 +278,10 @@ export class StageSystemMenu3D {
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
-    // Pre-allocate 16 reusable row meshes
-    for (let i = 0; i < 16; i++) {
+    // Pre-allocate 17 reusable row meshes (compact pitch keeps all 17 rows above bottom HUD)
+    for (let i = 0; i < 17; i++) {
       const btn = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.34, 0.034),
+        new THREE.PlaneGeometry(0.34, 0.032),
         new THREE.MeshBasicMaterial({
           color: '#ffffff',
           transparent: true,
@@ -261,7 +289,7 @@ export class StageSystemMenu3D {
           depthWrite: false
         })
       );
-      btn.position.set(0, 0.184 - i * 0.0375, 0.003);
+      btn.position.set(0, 0.186 - i * 0.0352, 0.003);
       btn.renderOrder = 42;
       this.buttonMeshes.push(btn);
       this.group.add(btn);
@@ -292,6 +320,13 @@ export class StageSystemMenu3D {
 
   openSettings(): void {
     this.view = 'settings';
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  openAgentMenu(): void {
+    this.view = 'agent';
     this.hoveredIdx = -1;
     this.group.visible = true;
     this.rebuildRows();
@@ -435,9 +470,57 @@ export class StageSystemMenu3D {
     if (this.view === 'settings') this.rebuildRows();
   }
 
+  setAgentBridgeState(next: AgentBridgeUiState): void {
+    if (
+      this.agentState.connected === next.connected &&
+      this.agentState.locked === next.locked &&
+      this.agentState.peerCount === next.peerCount &&
+      this.agentState.undoDepth === next.undoDepth
+    ) {
+      return;
+    }
+    this.agentState = { ...next };
+    if (this.view === 'main' || this.view === 'agent') this.rebuildRows();
+  }
+
   private rebuildRows(): void {
     if (this.view === 'main') {
-      this.activeSpecs = buildMainItems(this.audioPlaying, this.xrMode, this.skinId, this.cableMode, this.moveRotationLock);
+      this.activeSpecs = buildMainItems(
+        this.audioPlaying,
+        this.xrMode,
+        this.skinId,
+        this.cableMode,
+        this.moveRotationLock,
+        this.agentState
+      );
+    } else if (this.view === 'agent') {
+      const { connected, locked, peerCount, undoDepth } = this.agentState;
+      this.activeSpecs = [
+        {
+          id: 'agent_connect',
+          action: 'connect_agent',
+          label: connected ? 'AGENT CONNECTION INFO' : 'CONNECT AGENT',
+          badge: connected ? (peerCount > 1 ? `COLLAB (${peerCount})` : 'SOLO ROOM') : 'OPEN DRAWER',
+          accent: connected ? '#2ED573' : '#38E8DF'
+        },
+        {
+          id: 'agent_lock',
+          action: 'toggle_agent_lock',
+          label: locked ? 'AGENT LOCK: ON' : 'AGENT LOCK: OFF',
+          badge: connected ? (locked ? 'READ-ONLY' : 'WRITABLE') : 'NO ROOM',
+          accent: locked ? '#FFA502' : '#2ED573',
+          reserved: !connected
+        },
+        {
+          id: 'agent_undo',
+          action: 'undo_agent',
+          label: undoDepth > 0 ? `UNDO AGENT (${undoDepth})` : 'UNDO AGENT',
+          badge: undoDepth > 0 ? 'REVERT TURN' : 'EMPTY',
+          accent: undoDepth > 0 ? '#FF4757' : '#64748B',
+          reserved: !connected || undoDepth === 0
+        },
+        { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
+      ];
     } else if (this.view === 'settings') {
       this.activeSpecs = [
         {
@@ -562,17 +645,21 @@ export class StageSystemMenu3D {
           ? 'LOAD SCENE'
           : this.view === 'saved_slot_actions'
             ? 'SAVED SCENE'
-            : this.view === 'tutorials' || this.view === 'tutorial_chapter'
-              ? 'TUTORIALS & LESSONS'
-              : this.view === 'live_sets'
-                ? 'FULL LIVE SETS'
-                : 'STAGE SYSTEM MENU';
+            : this.view === 'agent'
+              ? 'AGENT BRIDGE'
+              : this.view === 'tutorials' || this.view === 'tutorial_chapter'
+                ? 'TUTORIALS & LESSONS'
+                : this.view === 'live_sets'
+                  ? 'FULL LIVE SETS'
+                  : 'STAGE SYSTEM MENU';
       const headerSub =
         this.view === 'main'
           ? 'SCENE · XR · TOOLS'
           : this.view === 'settings'
             ? 'HANDEDNESS · PAINT · LOCK'
-            : this.view === 'camera'
+            : this.view === 'agent'
+              ? 'MCP · LOCK · AGENT UNDO'
+              : this.view === 'camera'
               ? 'CAMERA PRESETS'
               : this.view === 'load'
                 ? 'RECENT SAVES · PRESET FOLDERS'

@@ -140,6 +140,27 @@ function writeSavedScene(sc: MxrScene): string {
   return `SAVED "${label}" (${badge})`;
 }
 
+function renameSavedScene(slotId: string, newName: string): string {
+  const clean = newName.trim().slice(0, 20).toUpperCase();
+  if (!clean) return 'RENAME CANCELLED';
+  const list = readSavedScenes();
+  const target = list.find((s) => s.id === slotId);
+  if (!target) return 'SAVED SCENE NOT FOUND';
+  target.label = clean;
+  target.scene.title = clean;
+  localStorage.setItem(SAVED_SCENES_KEY, JSON.stringify(list));
+  return `RENAMED SAVE TO "${clean}"`;
+}
+
+function deleteSavedScene(slotId: string): string {
+  const list = readSavedScenes();
+  const target = list.find((s) => s.id === slotId);
+  if (!target) return 'SAVED SCENE NOT FOUND';
+  const next = list.filter((s) => s.id !== slotId);
+  localStorage.setItem(SAVED_SCENES_KEY, JSON.stringify(next));
+  return `DELETED SAVE "${target.label}"`;
+}
+
 const BUILTIN_SAMPLER_NAMES = ['KICK', 'SNARE', 'HAT', 'CHORD'] as const;
 const samplerSlotWindows = new Map<string, { familyBaseUri: string; startIndex: number; totalSlots: number }>();
 const samplerPrefetchSeq = new Map<string, number>();
@@ -488,6 +509,8 @@ const stage = new ModularXRStage(canvas, {
       label: s.label,
       ...(s.badge ? { badge: s.badge } : {})
     })),
+  onRequestRenameSavedScene: (slotId, newName) => renameSavedScene(slotId, newName),
+  onRequestDeleteSavedScene: (slotId) => deleteSavedScene(slotId),
   onRequestLoadScene: (slotId): MxrScene | null => {
     const preset = getScenePresetById(slotId);
     if (preset) return preset.createScene();

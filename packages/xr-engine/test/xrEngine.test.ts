@@ -27,12 +27,15 @@ import {
   auditRackPanelOverlaps,
   computeModulePanelLayout,
   computeRackBottomEdgeY,
+  computeStackedRackPoseAbove,
   fitWidenedFaderModules,
   getModuleWidthM,
   PANEL_GAP_M,
+  RACK_VERTICAL_STACK_PITCH_M,
   findNextOpenSlotOnRack,
   propagateRackTransformToModules,
-  solveMagneticModulePlacement
+  solveMagneticModulePlacement,
+  solveMagneticRackPlacement
 } from '../src/rack/PlacementSolver.js';
 import { LeftHandPalette3D } from '../src/ui/LeftHandPalette3D.js';
 import { ObjectContextMenu3D } from '../src/ui/ObjectContextMenu3D.js';
@@ -192,8 +195,12 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     menu.openFor({ kind: 'rack', id: 'rack_groove', label: 'GROOVE' });
     expect(menu.isActionEnabled('rename')).toBe(true);
     expect(menu.isActionEnabled('duplicate')).toBe(true);
+    expect(menu.isActionEnabled('widen_rack')).toBe(true);
+    expect(menu.isActionEnabled('shrink_rack')).toBe(true);
     menu.openFor({ kind: 'cable', id: 's_clk', label: 's_clk' });
     expect(menu.isActionEnabled('rename')).toBe(false);
+    expect(menu.isActionEnabled('widen_rack')).toBe(false);
+    expect(menu.isActionEnabled('shrink_rack')).toBe(false);
     expect(menu.isActionEnabled('delete')).toBe(true);
 
     const palette = new LeftHandPalette3D();
@@ -238,11 +245,24 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     ]);
     expect(sysMenu.currentView).toBe('load');
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.loadSlotId).toBe('saved_latest');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.isUserSave).toBe(true);
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.loadSlotId).toBe('saved_older');
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[2]!)?.action).toBe('open_tutorials');
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[3]!)?.action).toBe('open_live_sets');
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[4]!)?.loadSlotId).toBe('preset_empty');
     expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[5]!)?.action).toBe('back');
+
+    // Saved scene action submenu: LOAD / RENAME / DELETE / BACK
+    sysMenu.openSavedSlotActions({ id: 'saved_latest', label: 'LATEST JAM', badge: '12/02 07:30' });
+    expect(sysMenu.currentView).toBe('saved_slot_actions');
+    expect(sysMenu.currentSavedSlot?.id).toBe('saved_latest');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.loadSlotId).toBe('saved_latest');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[0]!)?.isUserSave).toBeUndefined();
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[1]!)?.action).toBe('rename_saved_scene');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[2]!)?.action).toBe('delete_saved_scene');
+    expect(sysMenu.getHitSpec(sysMenu.buttonMeshes[3]!)?.action).toBe('back');
+    sysMenu.goBack();
+    expect(sysMenu.currentView).toBe('load');
 
     // Navigate tutorials folder -> chapter -> back -> back -> live sets -> back -> main
     sysMenu.openTutorials();
@@ -646,5 +666,75 @@ describe('xr-engine architecture, CAD .glb kitbash, C2 cables & magnetic placeme
     }
 
     builder.dispose();
+  });
+
+  it('stacks racks vertically with magnetic snap and auto-links vertically aligned MatrixSeq16x4 as PARALLEL SYNC', () => {
+    const empty = createEmptyStageScene();
+    const baseRack = empty.racks![0]!;
+    baseRack.position = [0, 1.18, -0.36];
+    baseRack.rotation = [-0.20, 0, 0];
+
+    const s1Desc = getModuleDescriptor('MatrixSeq16x4')!;
+    const seq1: MxrModuleNode = {
+      id: 'seq_1',
+      typeId: 'MatrixSeq16x4',
+      panelFinish: s1Desc.panelFinish,
+      accentColor: '#38E8DF',
+      rackId: baseRack.id,
+      slotX: 0,
+      position: [0, 1.18, -0.36],
+      params: {}
+    };
+    empty.modules.push(seq1);
+    propagateRackTransformToModules(empty, baseRack);
+
+    // 1. computeStackedRackPoseAbove places a new rack flush above baseRack along its local +Y axis
+    const tier2Pose = computeStackedRackPoseAbove(empty, baseRack);
+    const dist12 = Math.hypot(
+      tier2Pose.position[0] - baseRack.position[0],
+      tier2Pose.position[1] - baseRack.position[1],
+      tier2Pose.position[2] - baseRack.position[2]
+    );
+    expect(dist12).toBeCloseTo(RACK_VERTICAL_STACK_PITCH_M, 4);
+    expect(tier2Pose.rotation).toEqual(baseRack.rotation);
+
+    // 2. Dropping a rack near the top of baseRack snaps flush and auto-links aligned MatrixSeq16x4 -> mode 2
+    const upperRack = {
+      id: 'rack_upper',
+      title: 'UPPER',
+      hpWidth: baseRack.hpWidth,
+      position: [tier2Pose.position[0] + 0.05, tier2Pose.position[1] + 0.03, tier2Pose.position[2] - 0.02] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number]
+    };
+    empty.racks!.push(upperRack);
+    const seq2: MxrModuleNode = {
+      id: 'seq_2',
+      typeId: 'MatrixSeq16x4',
+      panelFinish: s1Desc.panelFinish,
+      accentColor: '#FF4757',
+      rackId: upperRack.id,
+      slotX: 0,
+      position: [...upperRack.position],
+      params: {}
+    };
+    empty.modules.push(seq2);
+
+    const snap = solveMagneticRackPlacement(empty, upperRack);
+    expect(snap.snapped).toBe(true);
+    expect(snap.peerRackId).toBe(baseRack.id);
+    expect(snap.position[1]).toBeCloseTo(tier2Pose.position[1], 4);
+    expect(snap.rotation).toEqual(baseRack.rotation);
+    expect(snap.parallelLinks).toEqual([{ fromNode: 'seq_1', toNode: 'seq_2', mode: 2 }]);
+
+    // 3. With tier 2 occupied, computeStackedRackPoseAbove climbs cleanly to tier 3
+    upperRack.position = snap.position;
+    upperRack.rotation = snap.rotation;
+    const tier3Pose = computeStackedRackPoseAbove(empty, baseRack);
+    const dist13 = Math.hypot(
+      tier3Pose.position[0] - baseRack.position[0],
+      tier3Pose.position[1] - baseRack.position[1],
+      tier3Pose.position[2] - baseRack.position[2]
+    );
+    expect(dist13).toBeCloseTo(RACK_VERTICAL_STACK_PITCH_M * 2, 4);
   });
 });

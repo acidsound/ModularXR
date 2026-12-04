@@ -429,7 +429,7 @@ export function findNextOpenSlotOnRack(
         if (other.id === movingMod.id || other.typeId !== 'MatrixSeq16x4' || other.rackId === rack.id) continue;
         const dx = Math.abs(worldPos[0] - other.position[0]);
         const dy = Math.abs(worldPos[1] - other.position[1]);
-        if (dx < 0.055 && dy > 0.14 && dy < 0.42) {
+        if (dx < 0.095 && dy > 0.14 && dy < 0.42) {
           seqLink = { fromNode: other.id, toNode: movingMod.id, mode: 2 };
           break;
         }
@@ -507,6 +507,25 @@ export function solveMagneticModulePlacement(
         }
       }
 
+      // If dropping a MatrixSeq16x4 into a stacked rack above/below another MatrixSeq16x4,
+      // magnetically align its horizontal slotX with the peer sequencer for effortless PARALLEL SYNC!
+      if (!edgeMatched && movingMod.typeId === 'MatrixSeq16x4') {
+        const rackOrigin = new THREE.Vector3(bestRack.position[0], bestRack.position[1], bestRack.position[2]);
+        const rackEuler = new THREE.Euler(bestRack.rotation[0], bestRack.rotation[1], bestRack.rotation[2], 'XYZ');
+        const invRackQ = new THREE.Quaternion().setFromEuler(rackEuler).invert();
+        for (const other of scene.modules) {
+          if (other.id === movingMod.id || other.typeId !== 'MatrixSeq16x4' || other.rackId === bestRack.id) continue;
+          const otherLocal = new THREE.Vector3(other.position[0], other.position[1], other.position[2])
+            .sub(rackOrigin)
+            .applyQuaternion(invRackQ);
+          const dy = Math.abs(otherLocal.y);
+          if (Math.abs(bestLocalX - otherLocal.x) < 0.095 && dy > 0.14 && dy < 0.42) {
+            snappedEdgeX = otherLocal.x;
+            break;
+          }
+        }
+      }
+
       const finalSlotX = clampNonOverlappingRackSlot(scene, bestRack, movingMod.id, movingW, snappedEdgeX);
       const worldPos = rackSlotToWorldPosition(bestRack, finalSlotX);
 
@@ -515,7 +534,7 @@ export function solveMagneticModulePlacement(
           if (other.id === movingMod.id || other.typeId !== 'MatrixSeq16x4' || other.rackId === bestRack.id) continue;
           const dx = Math.abs(worldPos[0] - other.position[0]);
           const dy = Math.abs(worldPos[1] - other.position[1]);
-          if (dx < 0.055 && dy > 0.14 && dy < 0.42) {
+          if (dx < 0.095 && dy > 0.14 && dy < 0.42) {
             seqLink = { fromNode: other.id, toNode: movingMod.id, mode: 2 };
             break;
           }
@@ -591,6 +610,113 @@ export function solveMagneticModulePlacement(
     worldPosition: [dropWorldPos[0], Math.max(0.25, dropWorldPos[1]), dropWorldPos[2]],
     worldRotation: [...dropWorldRot] as Vec3,
     snappedKind: 'free'
+  };
+}
+
+export interface RackMagneticSnapResult {
+  snapped: boolean;
+  peerRackId?: string;
+  position: Vec3;
+  rotation: Vec3;
+  parallelLinks: SequencerMagneticLink[];
+}
+
+export const RACK_VERTICAL_STACK_PITCH_M = ROW_HEIGHT_3U_M + 0.036;
+
+/**
+ * Computes the magnetic stacked pose directly above `baseRack` along its local +Y axis.
+ * If another rack already occupies that spot, climbs to the next open tier above it.
+ */
+export function computeStackedRackPoseAbove(
+  scene: MxrScene,
+  baseRack: MxrRack
+): { position: Vec3; rotation: Vec3 } {
+  const euler = new THREE.Euler(baseRack.rotation[0], baseRack.rotation[1], baseRack.rotation[2], 'XYZ');
+  const step = new THREE.Vector3(0, RACK_VERTICAL_STACK_PITCH_M, 0).applyEuler(euler);
+  const pos = new THREE.Vector3(baseRack.position[0], baseRack.position[1], baseRack.position[2]);
+  const racks = scene.racks ?? [];
+  for (let tier = 0; tier < 6; tier++) {
+    pos.add(step);
+    const occupied = racks.some(
+      (r) =>
+        Math.hypot(r.position[0] - pos.x, r.position[1] - pos.y, r.position[2] - pos.z) <
+        RACK_VERTICAL_STACK_PITCH_M * 0.65
+    );
+    if (!occupied) break;
+  }
+  return {
+    position: [pos.x, pos.y, pos.z],
+    rotation: [...baseRack.rotation] as Vec3
+  };
+}
+
+export function solveMagneticRackPlacement(
+  scene: MxrScene,
+  movingRack: MxrRack
+): RackMagneticSnapResult {
+  const peers = (scene.racks ?? []).filter((r) => r.id !== movingRack.id);
+  const dropV = new THREE.Vector3(movingRack.position[0], movingRack.position[1], movingRack.position[2]);
+
+  let bestPeer: MxrRack | null = null;
+  let bestSignY = 1;
+  let bestScore = Infinity;
+
+  for (const peer of peers) {
+    const peerPos = new THREE.Vector3(peer.position[0], peer.position[1], peer.position[2]);
+    const peerEuler = new THREE.Euler(peer.rotation[0], peer.rotation[1], peer.rotation[2], 'XYZ');
+    const invQ = new THREE.Quaternion().setFromEuler(peerEuler).invert();
+    const rel = dropV.clone().sub(peerPos).applyQuaternion(invQ);
+
+    const yErr = Math.abs(Math.abs(rel.y) - RACK_VERTICAL_STACK_PITCH_M);
+    if (Math.abs(rel.x) < 0.22 && Math.abs(rel.z) < 0.22 && yErr < 0.14) {
+      const score = Math.hypot(rel.x, rel.z, yErr);
+      if (score < bestScore) {
+        bestScore = score;
+        bestPeer = peer;
+        bestSignY = rel.y >= 0 ? 1 : -1;
+      }
+    }
+  }
+
+  let finalPos: Vec3 = [...movingRack.position] as Vec3;
+  let finalRot: Vec3 = [...movingRack.rotation] as Vec3;
+
+  if (bestPeer) {
+    const peerPos = new THREE.Vector3(bestPeer.position[0], bestPeer.position[1], bestPeer.position[2]);
+    const peerEuler = new THREE.Euler(bestPeer.rotation[0], bestPeer.rotation[1], bestPeer.rotation[2], 'XYZ');
+    const offset = new THREE.Vector3(0, bestSignY * RACK_VERTICAL_STACK_PITCH_M, 0).applyEuler(peerEuler);
+    const snappedY = peerPos.y + offset.y;
+    if (snappedY >= 1.02) {
+      finalPos = [peerPos.x + offset.x, snappedY, peerPos.z + offset.z];
+      finalRot = [...bestPeer.rotation] as Vec3;
+    } else {
+      bestPeer = null;
+    }
+  }
+
+  // Detect vertically aligned MatrixSeq16x4 pairs across stacked racks -> auto PARALLEL SYNC (mode: 2)
+  const parallelLinks: SequencerMagneticLink[] = [];
+  const tempRack: MxrRack = { ...movingRack, position: finalPos, rotation: finalRot };
+  const movingSeqs = scene.modules.filter((m) => m.rackId === movingRack.id && m.typeId === 'MatrixSeq16x4');
+  const otherSeqs = scene.modules.filter((m) => m.rackId !== movingRack.id && m.typeId === 'MatrixSeq16x4');
+  for (const mSeq of movingSeqs) {
+    const wp = rackSlotToWorldPosition(tempRack, mSeq.slotX ?? 0);
+    for (const oSeq of otherSeqs) {
+      const dx = Math.abs(wp[0] - oSeq.position[0]);
+      const dy = Math.abs(wp[1] - oSeq.position[1]);
+      if (dx < 0.095 && dy > 0.14 && dy < 0.42) {
+        parallelLinks.push({ fromNode: oSeq.id, toNode: mSeq.id, mode: 2 });
+        break;
+      }
+    }
+  }
+
+  return {
+    snapped: Boolean(bestPeer),
+    ...(bestPeer ? { peerRackId: bestPeer.id } : {}),
+    position: finalPos,
+    rotation: finalRot,
+    parallelLinks
   };
 }
 

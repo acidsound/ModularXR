@@ -15,6 +15,8 @@ export type StageSystemAction =
   | 'open_load'
   | 'open_tutorials'
   | 'open_live_sets'
+  | 'rename_saved_scene'
+  | 'delete_saved_scene'
   | 'new_empty'
   | 'toggle_groove'
   | 'panic'
@@ -38,6 +40,7 @@ export type StageSystemAction =
 export type StageSystemMenuView =
   | 'main'
   | 'load'
+  | 'saved_slot_actions'
   | 'tutorials'
   | 'tutorial_chapter'
   | 'live_sets'
@@ -67,6 +70,7 @@ interface MenuItemSpec {
   id: string;
   action?: StageSystemAction;
   loadSlotId?: string;
+  isUserSave?: boolean;
   loadHint?: string;
   tutorialChapterId?: TutorialChapterId;
   cameraPresetId?: string;
@@ -187,6 +191,7 @@ export class StageSystemMenu3D {
   readonly buttonMeshes: THREE.Mesh[] = [];
   private view: StageSystemMenuView = 'main';
   private activeTutorialChapter: TutorialChapterId = 'basics';
+  private activeSavedSlot: SavedSceneSlotSummary | null = null;
   private loadSlots: SavedSceneSlotSummary[] = [];
   private hoveredIdx = -1;
   private activeSpecs: MenuItemSpec[] = [];
@@ -281,6 +286,10 @@ export class StageSystemMenu3D {
     return this.activeTutorialChapter;
   }
 
+  get currentSavedSlot(): SavedSceneSlotSummary | null {
+    return this.activeSavedSlot;
+  }
+
   openSettings(): void {
     this.view = 'settings';
     this.hoveredIdx = -1;
@@ -297,7 +306,16 @@ export class StageSystemMenu3D {
 
   openLoadList(slots: SavedSceneSlotSummary[]): void {
     this.view = 'load';
+    this.activeSavedSlot = null;
     this.loadSlots = slots.slice(0, 10);
+    this.hoveredIdx = -1;
+    this.group.visible = true;
+    this.rebuildRows();
+  }
+
+  openSavedSlotActions(slot: SavedSceneSlotSummary): void {
+    this.activeSavedSlot = slot;
+    this.view = 'saved_slot_actions';
     this.hoveredIdx = -1;
     this.group.visible = true;
     this.rebuildRows();
@@ -330,8 +348,9 @@ export class StageSystemMenu3D {
       this.openTutorials();
       return;
     }
-    if (this.view === 'tutorials' || this.view === 'live_sets') {
+    if (this.view === 'tutorials' || this.view === 'live_sets' || this.view === 'saved_slot_actions') {
       this.view = 'load';
+      this.activeSavedSlot = null;
       this.hoveredIdx = -1;
       this.group.visible = true;
       this.rebuildRows();
@@ -497,12 +516,21 @@ export class StageSystemMenu3D {
         })),
         { id: 'back', action: 'back', label: '◀ BACK TO LOAD', accent: '#64748B' }
       ];
+    } else if (this.view === 'saved_slot_actions' && this.activeSavedSlot) {
+      const slot = this.activeSavedSlot;
+      this.activeSpecs = [
+        { id: `act_load_${slot.id}`, loadSlotId: slot.id, label: 'LOAD SCENE', badge: slot.badge ?? 'OPEN', accent: '#2ED573' },
+        { id: `act_rename_${slot.id}`, action: 'rename_saved_scene', label: 'RENAME SCENE', badge: 'KEYBOARD', accent: '#38E8DF' },
+        { id: `act_delete_${slot.id}`, action: 'delete_saved_scene', label: 'DELETE SCENE', badge: 'REMOVE', accent: '#FF4757' },
+        { id: 'back', action: 'back', label: '◀ BACK TO LOAD', accent: '#64748B' }
+      ];
     } else {
       const savedRows: MenuItemSpec[] =
         this.loadSlots.length > 0
           ? this.loadSlots.map((s) => ({
               id: `slot_${s.id}`,
               loadSlotId: s.id,
+              isUserSave: true,
               label: s.label,
               badge: s.badge ?? 'SAVED',
               accent: '#2ED573'
@@ -532,11 +560,13 @@ export class StageSystemMenu3D {
       const headerTop =
         this.view === 'load'
           ? 'LOAD SCENE'
-          : this.view === 'tutorials' || this.view === 'tutorial_chapter'
-            ? 'TUTORIALS & LESSONS'
-            : this.view === 'live_sets'
-              ? 'FULL LIVE SETS'
-              : 'STAGE SYSTEM MENU';
+          : this.view === 'saved_slot_actions'
+            ? 'SAVED SCENE'
+            : this.view === 'tutorials' || this.view === 'tutorial_chapter'
+              ? 'TUTORIALS & LESSONS'
+              : this.view === 'live_sets'
+                ? 'FULL LIVE SETS'
+                : 'STAGE SYSTEM MENU';
       const headerSub =
         this.view === 'main'
           ? 'SCENE · XR · TOOLS'
@@ -546,11 +576,13 @@ export class StageSystemMenu3D {
               ? 'CAMERA PRESETS'
               : this.view === 'load'
                 ? 'RECENT SAVES · PRESET FOLDERS'
-                : this.view === 'tutorials'
-                  ? 'SELECT CHAPTER (01–13)'
-                  : this.view === 'tutorial_chapter'
-                    ? (chapterInfo?.title ?? 'SELECT LESSON')
-                    : 'COMPLETE PERFORMANCE RIGS (14–18)';
+                : this.view === 'saved_slot_actions'
+                  ? (this.activeSavedSlot?.label ?? 'MANAGE SAVE')
+                  : this.view === 'tutorials'
+                    ? 'SELECT CHAPTER (01–13)'
+                    : this.view === 'tutorial_chapter'
+                      ? (chapterInfo?.title ?? 'SELECT LESSON')
+                      : 'COMPLETE PERFORMANCE RIGS (14–18)';
       ctx.fillStyle = '#38E8DF';
       ctx.font = textFont(800, 18);
       drawText(ctx, headerTop, 10, 22);

@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import { createTextCanvas, createTextTexture, drawText, textFont } from './TextTexture3D.js';
 
-export type ContextMenuAction = 'load_sample' | 'rename' | 'duplicate' | 'delete' | 'close';
+export type ContextMenuAction =
+  | 'load_sample'
+  | 'widen_rack'
+  | 'shrink_rack'
+  | 'rename'
+  | 'duplicate'
+  | 'delete'
+  | 'close';
 
 export interface SelectedStageEntity {
   kind: 'module' | 'rack' | 'cable';
@@ -12,6 +19,8 @@ export interface SelectedStageEntity {
 
 const MENU_ACTIONS: readonly { action: ContextMenuAction; label: string; accent: string }[] = [
   { action: 'load_sample', label: 'LOAD SAMPLE', accent: '#FFB020' },
+  { action: 'widen_rack', label: 'WIDEN (+24HP)', accent: '#38E8DF' },
+  { action: 'shrink_rack', label: 'SHRINK (-24HP)', accent: '#38E8DF' },
   { action: 'rename', label: 'RENAME', accent: '#38E8DF' },
   { action: 'duplicate', label: 'DUPLICATE', accent: '#2ED573' },
   { action: 'delete', label: 'DELETE', accent: '#FF4757' },
@@ -57,7 +66,7 @@ export class ObjectContextMenu3D {
     this.group.renderOrder = 40;
 
     const backPlate = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.28, 0.335),
+      new THREE.PlaneGeometry(0.28, 0.435),
       new THREE.MeshBasicMaterial({
         color: '#0B0E14',
         transparent: true,
@@ -88,7 +97,7 @@ export class ObjectContextMenu3D {
         depthWrite: false
       })
     );
-    headerMesh.position.set(0, 0.132, 0.002);
+    headerMesh.position.set(0, 0.182, 0.002);
     headerMesh.renderOrder = 41;
     this.group.add(headerMesh);
 
@@ -102,7 +111,7 @@ export class ObjectContextMenu3D {
           depthWrite: false
         })
       );
-      btn.position.set(0, 0.078 - idx * 0.052, 0.003);
+      btn.position.set(0, 0.128 - idx * 0.050, 0.003);
       btn.renderOrder = 42;
       btn.userData = { contextMenuAction: spec.action };
       this.buttonMeshes.push(btn);
@@ -139,6 +148,9 @@ export class ObjectContextMenu3D {
     if (!this.target) return false;
     if (action === 'load_sample') {
       return this.target.kind === 'module' && this.target.moduleTypeId === 'OneshotSampler';
+    }
+    if (action === 'widen_rack' || action === 'shrink_rack') {
+      return this.target.kind === 'rack';
     }
     if (this.target.kind === 'cable' && (action === 'rename' || action === 'duplicate')) {
       return false;

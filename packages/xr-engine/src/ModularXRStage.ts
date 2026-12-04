@@ -51,11 +51,13 @@ import {
 import {
   HP_WIDTH_M,
   ROW_HEIGHT_3U_M,
+  computeStackedRackPoseAbove,
   findNextOpenSlotOnRack,
   fitWidenedFaderModules,
   getModuleWidthM,
   propagateRackTransformToModules,
-  solveMagneticModulePlacement
+  solveMagneticModulePlacement,
+  solveMagneticRackPlacement
 } from './rack/PlacementSolver.js';
 import { HIT_PROXY_LAYER, createNeonFloorGridMaterial } from './shaders/materials.js';
 import { FocusAndValueHUD3D } from './ui/FocusAndTooltip3D.js';
@@ -96,6 +98,8 @@ export interface StageCallbacks {
   onRequestSaveScene?: (scene: MxrScene) => string;
   onRequestListScenes?: () => SavedSceneSlotSummary[];
   onRequestLoadScene?: (slotId: string) => MxrScene | null;
+  onRequestRenameSavedScene?: (slotId: string, newName: string) => string | void;
+  onRequestDeleteSavedScene?: (slotId: string) => string | void;
   onRequestToggleAudio?: () => Promise<boolean> | boolean;
   onRequestOpenSdkDrawer?: () => void;
   onRequestOpenMxrDrawer?: () => void;
@@ -1384,13 +1388,35 @@ export class ModularXRStage {
   }
 
   private positionOverlayBillboard(group: THREE.Group, ox: number, oy: number, oz: number): void {
-    const activeCam: THREE.Camera = this.renderer.xr.isPresenting
-      ? this.renderer.xr.getCamera()
-      : this.camera;
-    activeCam.updateMatrixWorld(true);
-    this.tmpVecC.set(ox, oy, oz).applyMatrix4(activeCam.matrixWorld);
+    if (this.renderer.xr.isPresenting) {
+      const xrCam = this.renderer.xr.getCamera();
+      // In WebXR, WebXRManager writes world poses directly into xrCam.matrixWorld and sub-cameras.
+      // Do NOT call xrCam.updateMatrixWorld(true), which would overwrite it with unparented local pose.
+      const subCams = (xrCam as THREE.ArrayCamera).cameras;
+      if (subCams && subCams.length >= 2) {
+        this.tmpVecA.setFromMatrixPosition(subCams[0]!.matrixWorld);
+        this.tmpVecB.setFromMatrixPosition(subCams[1]!.matrixWorld);
+        this.tmpCamPos.addVectors(this.tmpVecA, this.tmpVecB).multiplyScalar(0.5);
+      } else {
+        this.tmpCamPos.setFromMatrixPosition(xrCam.matrixWorld);
+      }
+      this.tmpQuat.setFromRotationMatrix(xrCam.matrixWorld);
+      this.tmpCamFwd.set(0, 0, -1).applyQuaternion(this.tmpQuat);
+      const horizLen = Math.hypot(this.tmpCamFwd.x, this.tmpCamFwd.z);
+      const yaw = Math.atan2(-this.tmpCamFwd.x, -this.tmpCamFwd.z);
+      const pitch = Math.max(-0.45, Math.min(0.45, Math.atan2(this.tmpCamFwd.y, Math.max(1e-4, horizLen))));
+      this.tmpEuler.set(pitch, yaw, 0, 'YXZ');
+      this.tmpQuat.setFromEuler(this.tmpEuler);
+
+      this.tmpVecC.set(ox, oy, oz).applyQuaternion(this.tmpQuat).add(this.tmpCamPos);
+      group.position.copy(this.tmpVecC);
+      group.quaternion.copy(this.tmpQuat);
+      return;
+    }
+    this.camera.updateMatrixWorld(true);
+    this.tmpVecC.set(ox, oy, oz).applyMatrix4(this.camera.matrixWorld);
     group.position.copy(this.tmpVecC);
-    activeCam.getWorldQuaternion(this.tmpQuat);
+    this.camera.getWorldQuaternion(this.tmpQuat);
     group.quaternion.copy(this.tmpQuat);
   }
 
@@ -1429,6 +1455,38 @@ export class ModularXRStage {
 
     if (action === 'load_sample') {
       this.openSampleBrowserFor(target.id);
+      return;
+    }
+
+    if (action === 'widen_rack' || action === 'shrink_rack') {
+      if (target.kind !== 'rack') return;
+      const rack = this.currentScene.racks?.find((r) => r.id === target.id);
+      if (!rack) return;
+      const deltaHp = action === 'widen_rack' ? 24 : -24;
+      let minHp = 60;
+      const mounted = this.currentScene.modules.filter((m) => m.rackId === rack.id);
+      for (const m of mounted) {
+        const w = getModuleWidthM(m.typeId, this.customManifests.get(m.typeId)?.hpWidth);
+        const edge = Math.abs(m.slotX ?? 0) + w * 0.5;
+        minHp = Math.max(minHp, Math.ceil((edge * 2) / HP_WIDTH_M + 2));
+      }
+      const nextHp = Math.max(minHp, Math.min(240, rack.hpWidth + deltaHp));
+      if (nextHp === rack.hpWidth) {
+        this.callbacks.onStatusReadout?.(
+          action === 'widen_rack'
+            ? `RACK AT MAX WIDTH (${rack.hpWidth}HP)`
+            : `RACK AT MIN FIT WIDTH (${rack.hpWidth}HP)`
+        );
+        return;
+      }
+      this.history.recordMutation(this.currentScene, `RESIZE RACK ${rack.id} -> ${nextHp}HP`, () => {
+        rack.hpWidth = nextHp;
+      });
+      this.loadScene(this.currentScene, false);
+      this.selectRackById(rack.id);
+      this.notifyHistory();
+      this.callbacks.onSceneMutated?.();
+      this.callbacks.onStatusReadout?.(`RACK ${rack.title}: ${nextHp}HP`);
       return;
     }
 
@@ -1496,13 +1554,15 @@ export class ModularXRStage {
         if (!srcRack) return;
         const newRackId = `rack_${Date.now().toString(36).slice(-3)}`;
         const spawnedMods: Array<{ id: string; typeId: string }> = [];
+        const parallelLinks: Array<{ fromNode: string; toNode: string }> = [];
+        const stackedPose = computeStackedRackPoseAbove(this.currentScene, srcRack);
         this.history.recordMutation(this.currentScene, `DUPLICATE RACK ${srcRack.id}`, () => {
           const clonedRack: MxrRack = {
             id: newRackId,
             title: `${srcRack.title} COPY`,
             hpWidth: srcRack.hpWidth,
-            position: [srcRack.position[0], srcRack.position[1] + 0.30, srcRack.position[2]],
-            rotation: [...srcRack.rotation]
+            position: stackedPose.position,
+            rotation: stackedPose.rotation
           };
           this.currentScene!.racks = [...(this.currentScene!.racks ?? []), clonedRack];
           const childMods = this.currentScene!.modules.filter((m) => m.rackId === srcRack.id);
@@ -1512,17 +1572,26 @@ export class ModularXRStage {
             copyMod.rackId = newRackId;
             delete copyMod.seqSerialNextId;
             delete copyMod.seqParallelSyncId;
+            if (cm.typeId === 'MatrixSeq16x4') {
+              copyMod.seqParallelSyncId = cm.id;
+              parallelLinks.push({ fromNode: cm.id, toNode: copyMod.id });
+            }
             this.currentScene!.modules.push(copyMod);
             spawnedMods.push({ id: copyMod.id, typeId: copyMod.typeId });
           }
           propagateRackTransformToModules(this.currentScene!, clonedRack);
         });
         for (const sm of spawnedMods) this.callbacks.onModuleSpawned?.(sm.id, sm.typeId);
+        for (const pl of parallelLinks) this.callbacks.onSeqLinkChange?.(pl.fromNode, pl.toNode, 2);
         this.loadScene(this.currentScene, false);
         this.selectRackById(newRackId);
         this.notifyHistory();
         this.callbacks.onSceneMutated?.();
-        this.callbacks.onStatusReadout?.(`DUPLICATED RACK -> ${newRackId}`);
+        this.callbacks.onStatusReadout?.(
+          parallelLinks.length > 0
+            ? `STACKED RACK COPY + PARALLEL SYNC (${parallelLinks.length} SEQ)`
+            : `STACKED RACK COPY ABOVE ${srcRack.title}`
+        );
       }
       return;
     }
@@ -1636,19 +1705,33 @@ export class ModularXRStage {
   spawnRackInFront(): MxrRack | null {
     if (!this.currentScene) return null;
     const id = `rack_${Date.now().toString(36).slice(-3)}`;
-    this.camera.getWorldDirection(this.tmpCamFwd);
-    const camPos = this.camera.getWorldPosition(this.tmpCamPos);
-    const spawnPos: [number, number, number] = [
-      camPos.x + this.tmpCamFwd.x * 0.72,
-      Math.max(1.08, camPos.y - 0.14),
-      camPos.z + this.tmpCamFwd.z * 0.72
-    ];
+    const activeRack = this.getActiveTargetRack();
+    let spawnPos: [number, number, number];
+    let spawnRot: [number, number, number];
+    let hpWidth = 120;
+
+    if (activeRack) {
+      const stacked = computeStackedRackPoseAbove(this.currentScene, activeRack);
+      spawnPos = stacked.position;
+      spawnRot = stacked.rotation;
+      hpWidth = activeRack.hpWidth;
+    } else {
+      this.camera.getWorldDirection(this.tmpCamFwd);
+      const camPos = this.camera.getWorldPosition(this.tmpCamPos);
+      spawnPos = [
+        camPos.x + this.tmpCamFwd.x * 0.72,
+        Math.max(1.08, camPos.y - 0.14),
+        camPos.z + this.tmpCamFwd.z * 0.72
+      ];
+      spawnRot = [-0.22, this.locomotion.yaw, 0];
+    }
+
     const rack: MxrRack = {
       id,
       title: `AUX RACK ${((this.currentScene.racks?.length ?? 0) + 1)}`,
-      hpWidth: 120,
+      hpWidth,
       position: spawnPos,
-      rotation: [-0.22, this.locomotion.yaw, 0]
+      rotation: spawnRot
     };
     this.history.recordMutation(this.currentScene, `ADD RACK ${id}`, () => {
       this.currentScene!.racks = [...(this.currentScene!.racks ?? []), rack];
@@ -1657,7 +1740,11 @@ export class ModularXRStage {
     this.selectRackById(id);
     this.notifyHistory();
     this.callbacks.onSceneMutated?.();
-    this.callbacks.onStatusReadout?.(`SPAWNED MOVABLE 7U RACK (${id})`);
+    this.callbacks.onStatusReadout?.(
+      activeRack
+        ? `STACKED ${hpWidth}HP RACK ABOVE ${activeRack.title}`
+        : `SPAWNED MOVABLE 7U RACK (${id})`
+    );
     return rack;
   }
 
@@ -1865,12 +1952,38 @@ export class ModularXRStage {
     } else if (rackId) {
       const rack = this.currentScene.racks?.find((r) => r.id === rackId);
       if (rack) {
+        const snap = solveMagneticRackPlacement(this.currentScene, rack);
+        if (snap.snapped) {
+          rack.position = snap.position;
+          rack.rotation = snap.rotation;
+          const rEntry = this.builder.movableRacks.get(rackId);
+          if (rEntry) {
+            rEntry.group.position.set(snap.position[0], snap.position[1], snap.position[2]);
+            rEntry.group.rotation.set(snap.rotation[0], snap.rotation[1], snap.rotation[2]);
+          }
+        }
         propagateRackTransformToModules(this.currentScene, rack);
-        this.builder.syncInstanceMatrices();
-        this.cables3D.refreshTransforms(this.builder.jackMap);
-        this.syncTargetRackUI();
+        let linkedParallel = false;
+        for (const link of snap.parallelLinks) {
+          this.applySeqLink(link.fromNode, link.toNode, 2);
+          linkedParallel = true;
+        }
         this.history.commitTransaction(this.currentScene);
         this.notifyHistory();
+        if (linkedParallel) {
+          this.loadScene(this.currentScene, false);
+          this.selectRackById(rack.id);
+          this.callbacks.onStatusReadout?.(
+            `RACK STACKED · PARALLEL SYNC (${snap.parallelLinks.length} SEQ)`
+          );
+        } else {
+          this.builder.syncInstanceMatrices();
+          this.cables3D.refreshTransforms(this.builder.jackMap);
+          this.syncTargetRackUI();
+          if (snap.snapped) {
+            this.callbacks.onStatusReadout?.(`MAGNETIC STACK: ${rack.title} <-> ${snap.peerRackId}`);
+          }
+        }
         this.callbacks.onSceneMutated?.();
       }
     }
@@ -2561,6 +2674,14 @@ export class ModularXRStage {
           this.systemMenu3D.openTutorialChapter(spec.tutorialChapterId);
           return true;
         }
+        if (spec.isUserSave && spec.loadSlotId) {
+          this.systemMenu3D.openSavedSlotActions({
+            id: spec.loadSlotId,
+            label: spec.label,
+            ...(spec.badge ? { badge: spec.badge } : {})
+          });
+          return true;
+        }
         if (spec.loadSlotId) {
           const loaded =
             this.callbacks.onRequestLoadScene?.(spec.loadSlotId) ??
@@ -2599,9 +2720,52 @@ export class ModularXRStage {
         }
         switch (spec.action) {
           case 'save_scene': {
-            const msg = this.callbacks.onRequestSaveScene?.(this.currentScene) ?? 'SAVED SCENE';
             this.systemMenu3D.close();
-            this.callbacks.onStatusReadout?.(msg);
+            this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
+            const initialTitle = (this.currentScene.title || 'USER PATCH').slice(0, 20).toUpperCase();
+            this.keyboard3D.open(
+              'SAVE SCENE NAME',
+              initialTitle,
+              (enteredName) => {
+                if (!this.currentScene) return;
+                const cleanName = enteredName.trim().slice(0, 20);
+                if (cleanName) this.currentScene.title = cleanName;
+                const msg = this.callbacks.onRequestSaveScene?.(this.currentScene) ?? `SAVED "${this.currentScene.title}"`;
+                this.callbacks.onStatusReadout?.(msg);
+              }
+            );
+            break;
+          }
+          case 'rename_saved_scene': {
+            const slot = this.systemMenu3D.currentSavedSlot;
+            if (!slot) break;
+            this.systemMenu3D.close();
+            this.positionOverlayBillboard(this.keyboard3D.group, 0.0, -0.02, -0.64);
+            this.keyboard3D.open(
+              'RENAME SAVED SCENE',
+              slot.label,
+              (newName) => {
+                const msg = this.callbacks.onRequestRenameSavedScene?.(slot.id, newName);
+                if (msg) this.callbacks.onStatusReadout?.(msg);
+                const slots = this.callbacks.onRequestListScenes?.() ?? [];
+                this.systemMenu3D.openLoadList(slots);
+                this.positionSystemMenu();
+              },
+              () => {
+                const slots = this.callbacks.onRequestListScenes?.() ?? [];
+                this.systemMenu3D.openLoadList(slots);
+                this.positionSystemMenu();
+              }
+            );
+            break;
+          }
+          case 'delete_saved_scene': {
+            const slot = this.systemMenu3D.currentSavedSlot;
+            if (!slot) break;
+            const msg = this.callbacks.onRequestDeleteSavedScene?.(slot.id);
+            if (msg) this.callbacks.onStatusReadout?.(msg);
+            const slots = this.callbacks.onRequestListScenes?.() ?? [];
+            this.systemMenu3D.openLoadList(slots);
             break;
           }
           case 'open_load': {

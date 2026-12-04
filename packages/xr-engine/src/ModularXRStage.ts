@@ -232,6 +232,35 @@ export class ModularXRStage {
   private dragMode: 'orbit' | 'control' | 'cable' | 'spatial' | 'move_module' | 'move_rack' | null = null;
   private activeControl: InteractiveControl3D | null = null;
   private activeSpatial: SpatialInstrument3D | null = null;
+  private spatialStartOx = 0.5;
+  private spatialStartOy = 0.5;
+  private spatialStartOz = 0.5;
+  private spatialPlane = new THREE.Plane();
+  private xrSpatialOps: [
+    {
+      sp: SpatialInstrument3D;
+      source: 'controller' | 'hand';
+      isNear: boolean;
+      startCtrlWorld: THREE.Vector3;
+      startOx: number;
+      startOy: number;
+      startOz: number;
+      plane: THREE.Plane;
+    } | null,
+    {
+      sp: SpatialInstrument3D;
+      source: 'controller' | 'hand';
+      isNear: boolean;
+      startCtrlWorld: THREE.Vector3;
+      startOx: number;
+      startOy: number;
+      startOz: number;
+      plane: THREE.Plane;
+    } | null
+  ] = [null, null];
+  private xrHandRibbonActive: [string | null, string | null] = [null, null];
+  private readonly tmpSpatialVec = new THREE.Vector3();
+  private readonly tmpSpatialVec2 = new THREE.Vector3();
   private movingModuleId: string | null = null;
   private movingRackId: string | null = null;
   private movePlane = new THREE.Plane();
@@ -642,6 +671,7 @@ export class ModularXRStage {
         this.percStrikeDetectors[i]?.reset();
         if (this.activeCableOp?.xrControllerIndex === i) this.cancelActiveCableOp();
         this.xrMenuPress[i] = false;
+        this.releaseXrSpatialOp(i);
         this.releaseXrControl(i);
         this.showXrControlGlow(i, null, false);
       });
@@ -713,6 +743,9 @@ export class ModularXRStage {
           return;
         }
         this.finishXrControlHistory();
+        if (this.tryBeginXrControllerSpatial(i, ctrl)) {
+          return;
+        }
         this.triggerPrimaryHit(false, undefined, i);
       });
 
@@ -725,6 +758,10 @@ export class ModularXRStage {
 
       ctrl.addEventListener('selectend', () => {
         this.xrMenuPress[i] = false;
+        if (this.xrSpatialOps[i]?.source === 'controller') {
+          this.releaseXrSpatialOp(i);
+          return;
+        }
         if (this.xrGestures[i]) {
           if (ctrl.visible) this.updateXrControl(i);
           this.releaseXrControl(i);
@@ -808,6 +845,213 @@ export class ModularXRStage {
       this.notifyHistory();
       this.callbacks.onSceneMutated?.();
     }
+  }
+
+  private applySpatialInstrumentValues(
+    sp: SpatialInstrument3D,
+    nx: number,
+    ny: number,
+    nz: number,
+    pressure: number,
+    antenna?: number,
+    showFocusHud = false
+  ): void {
+    const cx = Math.max(0, Math.min(1, nx));
+    const cy = Math.max(0, Math.min(1, ny));
+    const cz = Math.max(0, Math.min(1, nz));
+    const pr = Math.max(0, Math.min(1, pressure));
+    const ant = antenna !== undefined ? Math.max(0, Math.min(1, antenna)) : undefined;
+    const mod = this.currentScene?.modules.find((m) => m.id === sp.nodeId);
+
+    if (sp.typeId === 'SnapshotMorphOrb') {
+      if (mod) {
+        mod.params.orb_x = cx;
+        mod.params.orb_y = cy;
+        mod.params.orb_z = cz;
+        if ((mod.params.active ?? 0) < 0.5) {
+          mod.params.active = 1.0;
+          this.callbacks.onParamChange?.(sp.nodeId, 'active', 1.0);
+        }
+      }
+      this.callbacks.onMorph3D?.(cx, cy, cz);
+      this.callbacks.onParamChange?.(sp.nodeId, 'orb_x', cx);
+      this.callbacks.onParamChange?.(sp.nodeId, 'orb_y', cy);
+      this.callbacks.onParamChange?.(sp.nodeId, 'orb_z', cz);
+      const readout = `X=${cx.toFixed(2)} Y=${cy.toFixed(2)} Z=${cz.toFixed(2)}`;
+      this.callbacks.onStatusReadout?.(`MORPH GIMBAL ${readout}`);
+      if (showFocusHud) {
+        this.focusHud.showOnTarget(sp.hitMesh, this.camera, 'MORPH GIMBAL', readout, STUDIO_PALETTE_5[3].hex, true);
+      }
+    } else if (sp.typeId === 'AirRibbonTheremin') {
+      if (mod) {
+        mod.params.pos_x = cx;
+        mod.params.height_y = cy;
+        mod.params.pressure = pr;
+        if (ant !== undefined) mod.params.antenna = ant;
+      }
+      this.callbacks.onParamChange?.(sp.nodeId, 'pos_x', cx);
+      this.callbacks.onParamChange?.(sp.nodeId, 'height_y', cy);
+      this.callbacks.onParamChange?.(sp.nodeId, 'pressure', pr);
+      if (ant !== undefined) {
+        this.callbacks.onParamChange?.(sp.nodeId, 'antenna', ant);
+      }
+      const readout = `X=${Math.round(cx * 100)}% Y=${Math.round(cy * 100)}%${ant !== undefined ? ` ANT=${Math.round(ant * 100)}%` : ''}`;
+      this.callbacks.onStatusReadout?.(`RIBBON BRIDGE ${readout}`);
+      if (showFocusHud) {
+        this.focusHud.showOnTarget(sp.hitMesh, this.camera, 'RIBBON BRIDGE', readout, STUDIO_PALETTE_5[1].hex, true);
+      }
+    }
+  }
+
+  private tryBeginXrControllerSpatial(index: number, ctrl: THREE.Group): boolean {
+    if (!this.currentScene || this.paintMode || this.activeCableOp || this.xrMovingModuleId || this.xrMovingRackId) {
+      return false;
+    }
+    const candidates = this.builder.spatialInstruments.filter(
+      (s) => s.typeId === 'SnapshotMorphOrb' || s.typeId === 'AirRibbonTheremin'
+    );
+    if (candidates.length === 0) return false;
+
+    const ctrlPos = ctrl.getWorldPosition(this.tmpSpatialVec);
+
+    // 1. Direct near-field proximity check (< 17cm from controller tip)
+    let nearSp: SpatialInstrument3D | null = null;
+    let nearDistSq = 0.17 * 0.17;
+    for (const sp of candidates) {
+      sp.root.getWorldPosition(this.tmpSpatialVec2);
+      const dSq = this.tmpSpatialVec2.distanceToSquared(ctrlPos);
+      if (dSq < nearDistSq) {
+        nearDistSq = dSq;
+        nearSp = sp;
+      }
+    }
+
+    if (nearSp) {
+      this.beginXrSpatialOp(index, nearSp, 'controller', true, ctrlPos);
+      return true;
+    }
+
+    // 2. Ray intersection against generous spatial hit volumes
+    const hits = this.raycaster.intersectObjects(
+      candidates.map((s) => s.hitMesh),
+      false
+    );
+    if (hits.length === 0) return false;
+    const hit = hits[0]!;
+    const nid = String(hit.object.userData.spatialNodeId ?? '');
+    const sp = candidates.find((s) => s.nodeId === nid);
+    if (!sp) return false;
+    this.beginXrSpatialOp(index, sp, 'controller', false, ctrlPos, hit.point);
+    return true;
+  }
+
+  private beginXrSpatialOp(
+    index: number,
+    sp: SpatialInstrument3D,
+    source: 'controller' | 'hand',
+    isNear: boolean,
+    actorWorldPos: THREE.Vector3,
+    initialHitPoint?: THREE.Vector3
+  ): void {
+    if (!this.currentScene) return;
+    this.selectModuleById(sp.nodeId);
+    this.history.beginTransaction(this.currentScene, `SPATIAL ${sp.nodeId}`);
+    const mod = this.currentScene.modules.find((m) => m.id === sp.nodeId);
+    const startOx = mod?.params.orb_x ?? 0.5;
+    const startOy = mod?.params.orb_y ?? 0.5;
+    const startOz = mod?.params.orb_z ?? 0.5;
+
+    const rootWorld = sp.root.getWorldPosition(new THREE.Vector3());
+    const plane = new THREE.Plane();
+    if (sp.typeId === 'AirRibbonTheremin') {
+      const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(sp.root.getWorldQuaternion(this.tmpQuat)).normalize();
+      plane.setFromNormalAndCoplanarPoint(normal, rootWorld);
+    } else {
+      const camDir = new THREE.Vector3();
+      this.camera.getWorldDirection(camDir);
+      plane.setFromNormalAndCoplanarPoint(camDir.negate(), rootWorld);
+    }
+
+    this.xrSpatialOps[index] = {
+      sp,
+      source,
+      isNear,
+      startCtrlWorld: actorWorldPos.clone(),
+      startOx,
+      startOy,
+      startOz,
+      plane
+    };
+
+    if (sp.typeId === 'AirRibbonTheremin') {
+      const samplePt = (isNear ? actorWorldPos : (initialHitPoint ?? rootWorld)).clone();
+      sp.root.worldToLocal(samplePt);
+      const px = Math.max(0, Math.min(1, 0.5 + samplePt.x / 0.26));
+      const hy = Math.max(0, Math.min(1, (samplePt.y + 0.04) / 0.18));
+      const ant = Math.max(0, Math.min(1, 1.0 - Math.max(0, samplePt.y) / 0.24));
+      this.applySpatialInstrumentValues(sp, px, hy, 0, 0.88, ant, true);
+    } else {
+      this.applySpatialInstrumentValues(sp, startOx, startOy, startOz, 1, undefined, true);
+    }
+  }
+
+  private updateXrSpatialOp(index: number, ctrl: THREE.Group): void {
+    const op = this.xrSpatialOps[index];
+    if (!op || op.source !== 'controller' || !ctrl.visible) return;
+    this.aimRayFromController(ctrl);
+    const ctrlPos = ctrl.getWorldPosition(this.tmpSpatialVec);
+
+    if (op.sp.typeId === 'SnapshotMorphOrb') {
+      if (op.isNear) {
+        const delta = this.tmpSpatialVec2.copy(ctrlPos).sub(op.startCtrlWorld);
+        const invQ = op.sp.root.getWorldQuaternion(this.tmpQuat).invert();
+        delta.applyQuaternion(invQ);
+        const nx = op.startOx + delta.x / 0.16;
+        const ny = op.startOy + delta.y / 0.16;
+        const nz = op.startOz - delta.z / 0.16;
+        this.applySpatialInstrumentValues(op.sp, nx, ny, nz, 1, undefined, true);
+      } else {
+        const hitPt = this.tmpSpatialVec2;
+        let nx = op.startOx;
+        let ny = op.startOy;
+        if (this.raycaster.ray.intersectPlane(op.plane, hitPt)) {
+          op.sp.root.worldToLocal(hitPt);
+          nx = Math.max(0, Math.min(1, 0.5 + hitPt.x / 0.28));
+          ny = Math.max(0, Math.min(1, 0.5 + hitPt.y / 0.28));
+        }
+        const push = ctrlPos.clone().sub(op.startCtrlWorld).dot(this.raycaster.ray.direction);
+        const nz = op.startOz + push / 0.18;
+        this.applySpatialInstrumentValues(op.sp, nx, ny, nz, 1, undefined, true);
+      }
+    } else if (op.sp.typeId === 'AirRibbonTheremin') {
+      const samplePt = this.tmpSpatialVec2;
+      if (op.isNear) {
+        samplePt.copy(ctrlPos);
+      } else if (!this.raycaster.ray.intersectPlane(op.plane, samplePt)) {
+        return;
+      }
+      op.sp.root.worldToLocal(samplePt);
+      const px = Math.max(0, Math.min(1, 0.5 + samplePt.x / 0.26));
+      const hy = Math.max(0, Math.min(1, (samplePt.y + 0.04) / 0.18));
+      const ant = Math.max(0, Math.min(1, 1.0 - Math.max(0, samplePt.y) / 0.24));
+      this.applySpatialInstrumentValues(op.sp, px, hy, 0, 0.88, ant, true);
+    }
+  }
+
+  private releaseXrSpatialOp(index: number): void {
+    const op = this.xrSpatialOps[index];
+    if (!op) return;
+    this.xrSpatialOps[index] = null;
+    if (op.sp.typeId === 'AirRibbonTheremin' && this.currentScene) {
+      const mod = this.currentScene.modules.find((m) => m.id === op.sp.nodeId);
+      if (mod) mod.params.pressure = 0.0;
+      this.callbacks.onParamChange?.(op.sp.nodeId, 'pressure', 0.0);
+    }
+    if (this.currentScene && this.history.commitTransaction(this.currentScene)) {
+      this.notifyHistory();
+      this.callbacks.onSceneMutated?.();
+    }
+    this.focusHud.hide();
   }
 
   private releaseXrControl(index: number): void {
@@ -1374,12 +1618,15 @@ export class ModularXRStage {
 
   private positionDesktopPalette(): void {
     const distance = 0.72;
-    const halfView = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * distance * this.camera.aspect;
+    const halfViewY = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * distance;
+    const halfView = halfViewY * this.camera.aspect;
     const edge = Math.max(0.008, halfView - 0.014);
     const halfWidth = PALETTE_WIDTH / 2;
     const scale = Math.min(1, edge / halfWidth);
     this.palette3D.group.scale.setScalar(scale);
-    this.positionOverlayBillboard(this.palette3D.group, Math.max(-0.28, -edge + halfWidth * scale), -0.02, -distance);
+    // Lift upward so the bottom hover-description card never clips off the bottom edge of the viewport
+    const yOffset = Math.min(0.11, halfViewY * 0.28);
+    this.positionOverlayBillboard(this.palette3D.group, Math.max(-0.28, -edge + halfWidth * scale), yOffset, -distance);
   }
 
   private positionSystemMenu(): void {
@@ -3175,6 +3422,23 @@ export class ModularXRStage {
           this.activeSpatial = sp;
           this.dragStartX = ev.clientX;
           this.dragStartY = ev.clientY;
+          const mod = this.currentScene.modules.find((m) => m.id === sp.nodeId);
+          this.spatialStartOx = mod?.params.orb_x ?? 0.5;
+          this.spatialStartOy = mod?.params.orb_y ?? 0.5;
+          this.spatialStartOz = mod?.params.orb_z ?? 0.5;
+          if (sp.typeId === 'AirRibbonTheremin') {
+            const rootWorld = sp.root.getWorldPosition(this.tmpSpatialVec);
+            const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(sp.root.getWorldQuaternion(this.tmpQuat)).normalize();
+            this.spatialPlane.setFromNormalAndCoplanarPoint(normal, rootWorld);
+            const localPt = spatialHits[0]!.point.clone();
+            sp.root.worldToLocal(localPt);
+            const px = Math.max(0, Math.min(1, 0.5 + localPt.x / 0.26));
+            const hy = Math.max(0, Math.min(1, (localPt.y + 0.04) / 0.18));
+            const ant = Math.max(0, Math.min(1, 1.0 - Math.max(0, localPt.y) / 0.24));
+            this.applySpatialInstrumentValues(sp, px, hy, 0, 0.88, ant, false);
+          } else if (sp.typeId === 'SnapshotMorphOrb') {
+            this.applySpatialInstrumentValues(sp, this.spatialStartOx, this.spatialStartOy, this.spatialStartOz, 1, undefined, false);
+          }
           return true;
         }
       }
@@ -3473,29 +3737,24 @@ export class ModularXRStage {
         this.updateCableGhostFromRay();
         this.updateHoverFocus(false);
       } else if (this.dragMode === 'spatial' && this.activeSpatial) {
-        const nx = Math.max(0, Math.min(1, 0.5 + (e.clientX - this.dragStartX) / 220));
-        const ny = Math.max(0, Math.min(1, 0.5 - (e.clientY - this.dragStartY) / 220));
-        if (this.currentScene) {
-          const mod = this.currentScene.modules.find((m) => m.id === this.activeSpatial!.nodeId);
-          if (mod) {
-            if (this.activeSpatial.typeId === 'SnapshotMorphOrb') {
-              mod.params.orb_x = nx;
-              mod.params.orb_y = ny;
-            } else if (this.activeSpatial.typeId === 'AirRibbonTheremin') {
-              mod.params.pos_x = nx;
-              mod.params.height_y = ny;
-            }
-          }
-        }
         if (this.activeSpatial.typeId === 'SnapshotMorphOrb') {
-          this.callbacks.onMorph3D?.(nx, ny, 0.35);
-          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'orb_x', nx);
-          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'orb_y', ny);
-          this.callbacks.onStatusReadout?.(`MORPH ORB X=${nx.toFixed(2)} Y=${ny.toFixed(2)}`);
+          const nx = Math.max(0, Math.min(1, this.spatialStartOx + (e.clientX - this.dragStartX) / 220));
+          const ny = e.shiftKey
+            ? this.spatialStartOy
+            : Math.max(0, Math.min(1, this.spatialStartOy - (e.clientY - this.dragStartY) / 220));
+          const nz = e.shiftKey
+            ? Math.max(0, Math.min(1, this.spatialStartOz - (e.clientY - this.dragStartY) / 220))
+            : this.spatialStartOz;
+          this.applySpatialInstrumentValues(this.activeSpatial, nx, ny, nz, 1, undefined, false);
         } else if (this.activeSpatial.typeId === 'AirRibbonTheremin') {
-          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pos_x', nx);
-          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'height_y', ny);
-          this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pressure', 0.85);
+          const hitPt = this.tmpSpatialVec;
+          if (this.raycaster.ray.intersectPlane(this.spatialPlane, hitPt)) {
+            this.activeSpatial.root.worldToLocal(hitPt);
+            const px = Math.max(0, Math.min(1, 0.5 + hitPt.x / 0.26));
+            const hy = Math.max(0, Math.min(1, (hitPt.y + 0.04) / 0.18));
+            const ant = Math.max(0, Math.min(1, 1.0 - Math.max(0, hitPt.y) / 0.24));
+            this.applySpatialInstrumentValues(this.activeSpatial, px, hy, 0, 0.88, ant, false);
+          }
         }
       } else if (this.dragMode === 'orbit') {
         const yaw = this.locomotion.yaw - (e.clientX - this.dragStartX) * 0.005;
@@ -3555,6 +3814,8 @@ export class ModularXRStage {
         }
       } else if (this.dragMode === 'spatial' && this.currentScene) {
         if (this.activeSpatial?.typeId === 'AirRibbonTheremin') {
+          const mod = this.currentScene.modules.find((m) => m.id === this.activeSpatial!.nodeId);
+          if (mod) mod.params.pressure = 0.0;
           this.callbacks.onParamChange?.(this.activeSpatial.nodeId, 'pressure', 0.0);
         }
         if (this.history.commitTransaction(this.currentScene)) {
@@ -3574,6 +3835,15 @@ export class ModularXRStage {
       'wheel',
       (e) => {
         e.preventDefault();
+        // Mouse wheel while dragging Morph Gimbal adjusts the 3D Z axis smoothly!
+        if (this.dragMode === 'spatial' && this.activeSpatial?.typeId === 'SnapshotMorphOrb') {
+          this.spatialStartOz = Math.max(0, Math.min(1, this.spatialStartOz - e.deltaY * 0.0012));
+          const mod = this.currentScene?.modules.find((m) => m.id === this.activeSpatial!.nodeId);
+          const ox = mod?.params.orb_x ?? this.spatialStartOx;
+          const oy = mod?.params.orb_y ?? this.spatialStartOy;
+          this.applySpatialInstrumentValues(this.activeSpatial, ox, oy, this.spatialStartOz, 1, undefined, false);
+          return;
+        }
         if (this.sampleBrowser3D.isOpen) {
           this.setRayFromPointer(e);
           const overBrowser = this.raycaster.intersectObject(this.sampleBrowser3D.backPlate, false);
@@ -3999,6 +4269,7 @@ export class ModularXRStage {
       const offStickY = offSrc?.gamepad?.axes[3] ?? 0;
       if (offStickY < -0.65) {
         if (!this.xrLeftStickYLatched && this.xrControllerModes[offIdx] !== 'drumstick') {
+          this.releaseXrSpatialOp(offIdx);
           this.releaseXrControl(offIdx);
           if (this.activeCableOp?.xrControllerIndex === offIdx) this.cancelActiveCableOp();
           this.setXrControllerMode(offIdx, 'drumstick');
@@ -4030,6 +4301,7 @@ export class ModularXRStage {
         }
       } else if (domStickY < -0.65) {
         if (!this.xrRightStickYLatched && this.xrControllerModes[domIdx] !== 'drumstick') {
+          this.releaseXrSpatialOp(domIdx);
           this.releaseXrControl(domIdx);
           if (this.activeCableOp?.xrControllerIndex === domIdx) this.cancelActiveCableOp();
           this.setXrControllerMode(domIdx, 'drumstick');
@@ -4155,6 +4427,13 @@ export class ModularXRStage {
         }
       }
 
+      // Active WebXR controller spatial instrument gestures (Morph Gimbal 3D & Ribbon Bridge) run at full 120Hz
+      for (let ci = 0; ci < 2; ci++) {
+        if (this.xrSpatialOps[ci]?.source === 'controller' && this.xrControllers[ci]) {
+          this.updateXrSpatialOp(ci, this.xrControllers[ci]!);
+        }
+      }
+
       // Active control gestures run at full 120Hz; idle hover raycasting is throttled to ~30Hz (33ms)
       const shouldHoverRaycast = nowMs - this.lastXrHoverRaycastMs >= 33;
       if (shouldHoverRaycast) this.lastXrHoverRaycastMs = nowMs;
@@ -4162,7 +4441,8 @@ export class ModularXRStage {
       const otherControl = this.updateXrControl(1 - domIdx, shouldHoverRaycast);
       const domControl = this.updateXrControl(domIdx, shouldHoverRaycast);
       this.updateXrHandTracking(dt, tSec, domIdx, offIdx);
-      if (!this.xrLocomotionGrab && !this.activeCableOp && !this.xrMovingModuleId && !this.xrMovingRackId) {
+      const anySpatialActive = Boolean(this.xrSpatialOps[0] || this.xrSpatialOps[1]);
+      if (!this.xrLocomotionGrab && !this.activeCableOp && !this.xrMovingModuleId && !this.xrMovingRackId && !anySpatialActive) {
         const activeGestureControl = this.xrGestures[domIdx]?.control ?? this.xrGestures[1 - domIdx]?.control;
         const focusedControl = activeGestureControl ?? domControl ?? otherControl;
         if (focusedControl) {
@@ -4434,6 +4714,38 @@ export class ModularXRStage {
         }
       }
 
+      // 1b. Bare-hand AirRibbonTheremin proximity hover & touch play
+      if (this.currentScene && !this.xrGestures[ci] && !this.xrSpatialOps[ci]) {
+        let activeRibbonId: string | null = null;
+        for (const sp of this.builder.spatialInstruments) {
+          if (sp.typeId !== 'AirRibbonTheremin') continue;
+          const localTip = this.tmpSpatialVec.copy(st.indexTip);
+          sp.root.worldToLocal(localTip);
+          if (
+            Math.abs(localTip.x) <= 0.18 &&
+            localTip.y >= -0.04 &&
+            localTip.y <= 0.26 &&
+            Math.abs(localTip.z) <= 0.14
+          ) {
+            activeRibbonId = sp.nodeId;
+            const px = Math.max(0, Math.min(1, 0.5 + localTip.x / 0.26));
+            const hy = Math.max(0, Math.min(1, (localTip.y + 0.02) / 0.22));
+            const ant = Math.max(0, Math.min(1, 1.0 - Math.max(0, localTip.y) / 0.26));
+            const pr = localTip.y <= 0.07 || st.pinching ? 0.88 : 0.0;
+            this.applySpatialInstrumentValues(sp, px, hy, 0, pr, ant, true);
+            break;
+          }
+        }
+        const prevRibbon = this.xrHandRibbonActive[ci];
+        if (prevRibbon && prevRibbon !== activeRibbonId) {
+          const prevMod = this.currentScene.modules.find((m) => m.id === prevRibbon);
+          if (prevMod) prevMod.params.pressure = 0.0;
+          this.callbacks.onParamChange?.(prevRibbon, 'pressure', 0.0);
+          this.focusHud.hide();
+        }
+        this.xrHandRibbonActive[ci] = activeRibbonId;
+      }
+
       // 2. Direct Index-Fingertip Poke on 16x4 step pads and LED buttons
       if (!st.pinching && !st.fistGrabbing && !this.xrGestures[ci] && this.currentScene) {
         let pokedKey: string | null = null;
@@ -4509,7 +4821,34 @@ export class ModularXRStage {
             this.selectModuleById(nearestCtrl.nodeId);
             this.showXrControlGlow(ci, nearestCtrl, true);
           }
+        } else if (!this.xrSpatialOps[ci]) {
+          // Bare-hand 3D pinch on SnapshotMorphOrb (Morph Gimbal)
+          let nearestOrb: SpatialInstrument3D | null = null;
+          let nearestOrbDistSq = 0.18 * 0.18;
+          for (const sp of this.builder.spatialInstruments) {
+            if (sp.typeId !== 'SnapshotMorphOrb') continue;
+            sp.root.getWorldPosition(this.tmpHandVec);
+            const dSq = this.tmpHandVec.distanceToSquared(st.pinchPoint);
+            if (dSq < nearestOrbDistSq) {
+              nearestOrbDistSq = dSq;
+              nearestOrb = sp;
+            }
+          }
+          if (nearestOrb) {
+            this.beginXrSpatialOp(ci, nearestOrb, 'hand', true, st.pinchPoint);
+          }
         }
+      } else if (st.pinching && this.xrSpatialOps[ci]?.source === 'hand') {
+        const op = this.xrSpatialOps[ci]!;
+        const delta = this.tmpSpatialVec2.copy(st.pinchPoint).sub(op.startCtrlWorld);
+        const invQ = op.sp.root.getWorldQuaternion(this.tmpQuat).invert();
+        delta.applyQuaternion(invQ);
+        const nx = op.startOx + delta.x / 0.16;
+        const ny = op.startOy + delta.y / 0.16;
+        const nz = op.startOz - delta.z / 0.16;
+        this.applySpatialInstrumentValues(op.sp, nx, ny, nz, 1, undefined, true);
+      } else if (st.pinchJustEnded && this.xrSpatialOps[ci]?.source === 'hand') {
+        this.releaseXrSpatialOp(ci);
       } else if (st.pinching && this.xrGestures[ci]) {
         const gesture = this.xrGestures[ci]!;
         this.tmpHandRay.origin.copy(st.pinchPoint);

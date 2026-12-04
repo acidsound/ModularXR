@@ -44,7 +44,6 @@ textarea {
 }
 
 .hud-top,
-.hud-bottom,
 .drawer {
   position: fixed;
   z-index: 10;
@@ -91,17 +90,6 @@ textarea {
   }
 }
 
-.hud-bottom {
-  left: 10px;
-  right: 10px;
-  bottom: 10px;
-  padding: 6px 8px;
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
-}
-
 .btn {
   background: #1b212c;
   color: #e9eef6;
@@ -128,7 +116,7 @@ textarea {
 
 .status-line {
   flex: 1;
-  min-width: 0;
+  min-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

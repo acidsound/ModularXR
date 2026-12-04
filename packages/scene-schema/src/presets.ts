@@ -39,7 +39,7 @@ export const TUTORIAL_CHAPTERS: readonly TutorialChapterInfo[] = [
   { id: 'basics', title: '01 · SOUND BASICS', badge: '4 LESSONS', accent: '#38E8DF' },
   { id: 'rhythm', title: '02 · RHYTHM & GROOVE', badge: '4 LESSONS', accent: '#FFA502' },
   { id: 'fx_space', title: '03 · FX & 3D SPACE', badge: '3 LESSONS', accent: '#A29BFE' },
-  { id: 'xr_instruments', title: '04 · XR INSTRUMENTS', badge: '2 LESSONS', accent: '#2ED573' }
+  { id: 'xr_instruments', title: '04 · XR INSTRUMENTS', badge: '3 LESSONS', accent: '#2ED573' }
 ] as const;
 
 const HP_M = XR_ERGONOMICS_SPEC.xrHpWidthMm / 1000;
@@ -1258,8 +1258,107 @@ function createLesson13MorphGimbalLab(): MxrScene {
   });
 }
 
+function createLesson14RibbonMorphDuo(): MxrScene {
+  const rackLow: MxrRack = {
+    id: 'rack_duo_pulse',
+    title: '14 · PULSE & MIX BUS',
+    hpWidth: 56,
+    position: [0.0, 1.14, -0.36],
+    rotation: [-0.28, 0.0, 0.0]
+  };
+  const rackHigh: MxrRack = {
+    id: 'rack_duo_voice',
+    title: '14 · RIBBON + MORPH 3D VOICE',
+    hpWidth: 158,
+    position: [0.0, 1.42, -0.44],
+    rotation: [-0.10, 0.0, 0.0]
+  };
+  const modules = [
+    ...packRack(rackLow, [
+      { id: 'kick_1', typeId: 'OneshotSampler', accentColor: C1, params: { pitch: 0.46, start: 0.0, decay: 0.72, drive: 0.34, bank: 0.0, reverse: 0.0 } },
+      { id: 'mix_1', typeId: 'MatrixMixer', accentColor: C4, params: { row1_mix: 0.72, row2_mix: 0.88, row3_mix: 0.0, row4_mix: 0.0, cross_tilt: 0.90, bipolar_mode: 0.0 } }
+    ]),
+    ...packRack(rackHigh, [
+      { id: 'clk_1', typeId: 'MasterClockDivider', accentColor: C2, params: { bpm: bpmNorm(116), swing: 0.12, div_a: 0.20, euclid_k: 0.34, run: 1.0 } },
+      { id: 'eseq_1', typeId: 'StepEuclideanSeq', accentColor: C0, params: { steps: 1.0, pulses: 0.25, rotate: 0.0, gate_len: 0.35, scale_span: 0.4, run: 1.0, euclid_mode: 1.0 } },
+      { id: 'qtz_1', typeId: 'CVQuantizer', accentColor: C4, params: { scale: 0.4, root: 0.1818, octave: 0.5, bypass: 0.0 } },
+      { id: 'vco_1', typeId: 'WavetableVCO', accentColor: C0, params: { coarse: 0.5, morph: 0.48, fm_depth: 0.18, sub_oct: 0.5 } },
+      { id: 'vcf_1', typeId: 'MultiModeLadderFilter', accentColor: C1, params: { cutoff: 0.58, res: 0.42, drive: 0.28, env_amt: 0.76, mode: 0.0 } },
+      { id: 'env_1', typeId: 'EnvelopeADSR', accentColor: C3, params: { attack: 0.08, decay: 0.44, sustain: 0.62, release: 0.52 } },
+      { id: 'vca_1', typeId: 'DualVCA', accentColor: C0, params: { gain_a: 0.84, gain_b: 0.42, curve: 0.62 } },
+      { id: 'fx_1', typeId: 'StereoDelayReverb', accentColor: C2, params: { delay_time: 0.36, feedback: 0.48, reverb_size: 0.74, mix: 0.42, ping_pong: 1.0 } }
+    ]),
+    // Symmetrical two-hand XR stage: Left = Ribbon Bridge (Pitch/Gate/Vib/Antenna), Right = Morph Gimbal (3D X/Y/Z)
+    makeSpatialNode('rib_1', 'AirRibbonTheremin', [-0.46, 1.24, -0.06], C1, { pos_x: 0.52, height_y: 0.50, pressure: 0.0, antenna: 0.34, quantize: 1.0, hold: 0.0 }),
+    makeSpatialNode('orb_1', 'SnapshotMorphOrb', [0.46, 1.24, -0.06], C3, { orb_x: 0.25, orb_y: 0.30, orb_z: 0.25, cv_depth: 0.45, active: 1.0 }),
+    ...makeMonitors(0.86, 1.44, -0.48)
+  ];
+  const cables: MxrCable[] = [
+    cable('l14_clk', 'clk_1', 'clk_1x', 'eseq_1', 'clk_in', C2),
+    cable('l14_kick_t', 'eseq_1', 'gate_out', 'kick_1', 'trig_in', C1),
+    // Ribbon Bridge drives quantized lead melody + filter vibrato + reverb/delay antenna send
+    cable('l14_rib_v', 'rib_1', 'voct_out', 'qtz_1', 'voct_in', C1),
+    cable('l14_qtz_v', 'qtz_1', 'voct_out', 'vco_1', 'voct_in', C0),
+    cable('l14_rib_g', 'rib_1', 'gate_out', 'env_1', 'gate_in', C3),
+    cable('l14_rib_c', 'rib_1', 'vib_out', 'vcf_1', 'cutoff_cv', C0),
+    cable('l14_rib_a', 'rib_1', 'antenna_out', 'fx_1', 'mix_cv', C4),
+    // Morph Gimbal CV outputs also directly sculpt wavetable morph & filter resonance
+    cable('l14_orb_m', 'orb_1', 'x_out', 'vco_1', 'morph_cv', C3),
+    cable('l14_orb_r', 'orb_1', 'y_out', 'vcf_1', 'res_cv', C1),
+    cable('l14_vco', 'vco_1', 'out', 'vcf_1', 'in', C0),
+    cable('l14_sub', 'vco_1', 'sub_out', 'vca_1', 'in_b', C4),
+    cable('l14_ev', 'env_1', 'env_out', 'vcf_1', 'env_cv', C3),
+    cable('l14_fv', 'vcf_1', 'out', 'vca_1', 'in_a', C1),
+    cable('l14_ea', 'env_1', 'env_out', 'vca_1', 'cv_a', C3),
+    cable('l14_eb', 'env_1', 'env_out', 'vca_1', 'cv_b', C3),
+    cable('l14_m1', 'kick_1', 'out', 'mix_1', 'in_1', C1),
+    cable('l14_m2', 'vca_1', 'mix_out', 'mix_1', 'in_2', C0),
+    cable('l14_fl', 'mix_1', 'out_a', 'fx_1', 'in_l', C0),
+    cable('l14_fr', 'mix_1', 'out_b', 'fx_1', 'in_r', C2),
+    ...wireStereoToMonitors('l14', 'fx_1', 'out_l', 'fx_1', 'out_r')
+  ];
+  const base = {
+    'vco_1.morph': 0.48,
+    'vco_1.fm_depth': 0.18,
+    'vcf_1.cutoff': 0.58,
+    'vcf_1.res': 0.42,
+    'vcf_1.drive': 0.28,
+    'env_1.attack': 0.08,
+    'env_1.decay': 0.44,
+    'env_1.sustain': 0.62,
+    'fx_1.feedback': 0.48,
+    'fx_1.reverb_size': 0.74,
+    'fx_1.mix': 0.42
+  };
+  return makeSceneBase({
+    title: '14 Ribbon & Morph Duo',
+    bpm: 116,
+    prngSeed: 114,
+    stageSkinId: 'neon_preview',
+    racks: [rackLow, rackHigh],
+    modules,
+    cables,
+    snapshots: buildSnapshots(base, [
+      { name: '000 WARM PAD', overrides: { 'vco_1.morph': 0.20, 'vcf_1.cutoff': 0.36, 'env_1.attack': 0.34, 'fx_1.reverb_size': 0.86 } },
+      { name: '100 ACID LEAD', overrides: { 'vco_1.morph': 0.78, 'vcf_1.cutoff': 0.52, 'vcf_1.res': 0.84, 'vcf_1.drive': 0.80 } },
+      { name: '010 CRYSTAL BELL', overrides: { 'vco_1.morph': 0.44, 'vco_1.fm_depth': 0.66, 'vcf_1.cutoff': 0.82, 'fx_1.mix': 0.56 } },
+      { name: '110 FM METAL', overrides: { 'vco_1.morph': 0.90, 'vco_1.fm_depth': 0.88, 'vcf_1.cutoff': 0.74, 'vcf_1.res': 0.68 } },
+      { name: '001 SUB DRONE', overrides: { 'vco_1.morph': 0.14, 'vcf_1.cutoff': 0.28, 'env_1.sustain': 0.90, 'fx_1.mix': 0.24 } },
+      { name: '101 DUB ECHO', overrides: { 'vco_1.morph': 0.68, 'vcf_1.cutoff': 0.56, 'fx_1.feedback': 0.82, 'fx_1.mix': 0.60 } },
+      { name: '011 SHIMMER HALL', overrides: { 'vco_1.morph': 0.32, 'vcf_1.cutoff': 0.78, 'fx_1.reverb_size': 0.96, 'fx_1.mix': 0.68 } },
+      { name: '111 HYPER DRIVE', overrides: { 'vco_1.morph': 0.96, 'vco_1.fm_depth': 0.72, 'vcf_1.cutoff': 0.92, 'vcf_1.drive': 0.92 } }
+    ]),
+    playerMacros: [
+      { id: 'm_cut', label: 'CUTOFF', nodeId: 'vcf_1', paramId: 'cutoff', color: C1 },
+      { id: 'm_ox', label: 'MORPH X', nodeId: 'orb_1', paramId: 'orb_x', color: C0 },
+      { id: 'm_oy', label: 'MORPH Y', nodeId: 'orb_1', paramId: 'orb_y', color: C3 },
+      { id: 'm_fx', label: 'SPACE', nodeId: 'fx_1', paramId: 'reverb_size', color: C4 }
+    ]
+  });
+}
+
 // =============================================================================
-// FULL LIVE SETS (Scenes 14–18)
+// FULL LIVE SETS (Scenes 15–19)
 // =============================================================================
 
 function createLiveSet14StudioStage(): MxrScene {
@@ -1984,61 +2083,72 @@ export const SCENE_PRESETS: readonly ScenePresetEntry[] = [
     hint: 'LESSON 13 · DRAG THE 3D MORPH ORB ACROSS 8 PATCH CORNERS',
     createScene: createLesson13MorphGimbalLab
   },
+  {
+    id: 'preset_tut_14_ribbon_morph_duo',
+    number: 14,
+    label: '14 RIBBON & MORPH DUO',
+    badge: 'RIBBON · MORPH',
+    group: 'tutorials',
+    category: 'xr_instruments',
+    accent: C3,
+    hint: 'LESSON 14 · PLAY MELODY ON LEFT RIBBON BRIDGE WHILE MORPHING TIMBRE IN 3D ON RIGHT GIMBAL',
+    createScene: createLesson14RibbonMorphDuo
+  },
 
-  // Full Live Sets (14–18)
+  // Full Live Sets (15–19)
   {
     id: 'preset_live_14_studio',
-    number: 14,
-    label: '14 STUDIO STANDING STAGE',
+    number: 15,
+    label: '15 STUDIO STANDING STAGE',
     badge: 'DEFAULT · 16M',
     group: 'live_sets',
     category: 'live_sets',
     accent: C2,
-    hint: 'LIVE SET 14 · FULL STANDING GROOVE STAGE WITH RIBBON & MORPH ORB',
+    hint: 'LIVE SET 15 · FULL STANDING GROOVE STAGE WITH RIBBON & MORPH ORB',
     createScene: createLiveSet14StudioStage
   },
   {
     id: 'preset_live_15_acid_64',
-    number: 15,
-    label: '15 ACID 64-STEP LIVE RIG',
+    number: 16,
+    label: '16 ACID 64-STEP LIVE RIG',
     badge: '64-STEP · NEON',
     group: 'live_sets',
     category: 'live_sets',
     accent: C1,
-    hint: 'LIVE SET 15 · 132 BPM 4-BAR ACID RIG · USE MORPH ORB FOR DROPS',
+    hint: 'LIVE SET 16 · 132 BPM 4-BAR ACID RIG · USE MORPH ORB FOR DROPS',
     createScene: createLiveSet15Acid64Rig
   },
   {
     id: 'preset_live_16_ambient',
-    number: 16,
-    label: '16 AMBIENT 3D GARDEN',
+    number: 17,
+    label: '17 AMBIENT 3D GARDEN',
     badge: 'GENERATIVE 3D',
     group: 'live_sets',
     category: 'live_sets',
     accent: C4,
-    hint: 'LIVE SET 16 · EVOLVING 3D AMBIENT · USE RIBBON & MORPH ORB',
+    hint: 'LIVE SET 17 · EVOLVING 3D AMBIENT · USE RIBBON & MORPH ORB',
     createScene: createLiveSet16Ambient3DGarden
   },
   {
     id: 'preset_live_17_poly_multi',
-    number: 17,
-    label: '17 POLYPHONIC MULTI-VOICE',
+    number: 18,
+    label: '18 POLYPHONIC MULTI-VOICE',
     badge: 'CHORD+BASS+DRM',
     group: 'live_sets',
     category: 'live_sets',
     accent: C0,
-    hint: 'LIVE SET 17 · 3-VOICE CHORD + BASS + DRUMS · RIBBON TRANSPOSES CHORDS',
+    hint: 'LIVE SET 18 · 3-VOICE CHORD + BASS + DRUMS · RIBBON TRANSPOSES CHORDS',
     createScene: createLiveSet17PolyphonicMultiVoice
   },
   {
     id: 'preset_live_18_pro_rig',
-    number: 18,
-    label: '18 PRO LIVE PERFORMANCE',
+    number: 19,
+    label: '19 PRO LIVE PERFORMANCE',
     badge: 'FULL ARENA · 29M',
     group: 'live_sets',
     category: 'live_sets',
     accent: C3,
-    hint: 'LIVE SET 18 · 4-RACK LIVE ARENA · 32-STEP + DUAL SYNTH + DRUMS + 3D FX + ORB',
+    hint: 'LIVE SET 19 · 4-RACK LIVE ARENA · 32-STEP + DUAL SYNTH + DRUMS + 3D FX + ORB',
     createScene: createLiveSet18ProPerformanceRig
   }
 ] as const;

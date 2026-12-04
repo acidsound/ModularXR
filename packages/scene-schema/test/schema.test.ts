@@ -46,15 +46,15 @@ describe('scene-schema', () => {
     expect(center['vcf_1.cutoff']).toBeLessThan(cutoff7);
   });
 
-  it('validates all 18 tutorial & live-set presets, DSP telemetry limits, ports, params, and full 19-module coverage', () => {
-    expect(SCENE_PRESETS).toHaveLength(18);
+  it('validates all 19 tutorial & live-set presets, DSP telemetry limits, ports, params, and full 19-module coverage', () => {
+    expect(SCENE_PRESETS).toHaveLength(19);
     expect(TUTORIAL_CHAPTERS).toHaveLength(4);
     expect(getLiveSetPresets()).toHaveLength(5);
     const tutorialCount = TUTORIAL_CHAPTERS.reduce(
       (sum, ch) => sum + getTutorialPresetsByChapter(ch.id).length,
       0
     );
-    expect(tutorialCount).toBe(13);
+    expect(tutorialCount).toBe(14);
 
     const seenIds = new Set<string>();
     const coveredTutorialModules = new Set<string>();

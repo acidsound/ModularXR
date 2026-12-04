@@ -2557,9 +2557,15 @@ export class ModuleBuilder3D {
       const ferroMat = createFerrofluidMaterial(STUDIO_PALETTE_5[0].hex, STUDIO_PALETTE_5[1].hex);
       const core = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'ferro_core', ferroMat);
       core.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
+      // Generous invisible CAD-derived spherical hit proxy covering the full gimbal rings for effortless XR/desktop targeting
+      const hitVolumeMat = new THREE.MeshBasicMaterial({ visible: false });
+      const hitVolume = this.kit.createMesh('11_spatial_gyro_gimbal.glb', 'ferro_core', hitVolumeMat);
+      hitVolume.scale.setScalar(2.4);
+      hitVolume.layers.set(HIT_PROXY_LAYER);
+      hitVolume.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
       const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02, this.activeSkinId === 'neon_preview', true);
       lbl.position.set(0, 0.14, 0);
-      root.add(outer, mid, inner, core, lbl);
+      root.add(outer, mid, inner, core, hitVolume, lbl);
       addJacks(-0.14);
 
       return {
@@ -2567,17 +2573,31 @@ export class ModuleBuilder3D {
         nodeIndex,
         typeId: 'SnapshotMorphOrb',
         root,
-        hitMesh: core,
-        update: (timeSec, _portV, normParams) => {
-          const ox = normParams.orb_x ?? 0.5;
-          const oy = normParams.orb_y ?? 0.5;
-          const oz = normParams.orb_z ?? 0.5;
-          outer.rotation.y = (ox - 0.5) * 1.4 + timeSec * 0.42;
-          mid.rotation.x = (oy - 0.5) * 1.4 + Math.PI * 0.25 + timeSec * 0.62;
-          inner.rotation.z = (oz - 0.5) * 1.4;
-          inner.rotation.y = Math.PI * 0.35 - timeSec * 0.88;
+        hitMesh: hitVolume,
+        update: (timeSec, portVoltages, normParams) => {
+          const base = nodeIndex * 8;
+          const inX = portVoltages[base + 0] ?? 0;
+          const inY = portVoltages[base + 1] ?? 0;
+          const inZ = portVoltages[base + 2] ?? 0;
+          const outX = portVoltages[base + 3] ?? 0;
+          const outY = portVoltages[base + 4] ?? 0;
+          const outZ = portVoltages[base + 5] ?? 0;
+          const hasAudioTelemetry =
+            outX > 1e-4 || outY > 1e-4 || outZ > 1e-4 ||
+            Math.abs(inX) > 1e-4 || Math.abs(inY) > 1e-4 || Math.abs(inZ) > 1e-4;
+          const hasCvMod = Math.abs(inX) > 1e-3 || Math.abs(inY) > 1e-3 || Math.abs(inZ) > 1e-3;
+          const ox = hasAudioTelemetry ? Math.max(0, Math.min(1, outX * 0.1)) : (normParams.orb_x ?? 0.5);
+          const oy = hasAudioTelemetry ? Math.max(0, Math.min(1, outY * 0.1)) : (normParams.orb_y ?? 0.5);
+          const oz = hasAudioTelemetry ? Math.max(0, Math.min(1, outZ * 0.1)) : (normParams.orb_z ?? 0.5);
+          const drift = hasCvMod ? 0.12 : 0.42;
+          outer.rotation.y = (ox - 0.5) * Math.PI + timeSec * drift;
+          mid.rotation.x = (oy - 0.5) * Math.PI + Math.PI * 0.25 + timeSec * (drift * 1.4);
+          inner.rotation.z = (oz - 0.5) * Math.PI;
+          inner.rotation.y = Math.PI * 0.35 - timeSec * (drift * 2.0);
+          core.position.set((ox - 0.5) * 0.042, (oy - 0.5) * 0.042, (oz - 0.5) * 0.042);
           ferroMat.uniforms.uTime!.value = timeSec;
-          ferroMat.uniforms.uActivity!.value = 0.35 + (ox + oy + oz) * 0.28;
+          const cvEnergy = hasCvMod ? Math.min(0.65, (Math.abs(inX) + Math.abs(inY) + Math.abs(inZ)) * 0.06) : 0;
+          ferroMat.uniforms.uActivity!.value = 0.35 + (ox + oy + oz) * 0.32 + cvEnergy;
         },
         setColor: (hex: string) => {
           ferroMat.uniforms.uColorA!.value.set(hex);
@@ -2598,9 +2618,26 @@ export class ModuleBuilder3D {
       });
       const strip = this.kit.createMesh('12_spatial_ribbon_perc.glb', 'ribbon_strip', stripMat);
       strip.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
+      // Glowing live pitch/height cursor along the ribbon strip
+      const cursorMat = new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+        transparent: true,
+        opacity: 0.55,
+        side: THREE.DoubleSide
+      });
+      const cursor = new THREE.Mesh(new THREE.PlaneGeometry(0.014, 0.034), cursorMat);
+      cursor.position.set(0, 0.012, 0.014);
+      // Generous invisible hit pad spanning the ribbon playing zone for XR ray & desktop clicking
+      const hitPad = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.30, 0.15),
+        new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide })
+      );
+      hitPad.position.set(0, 0.025, 0.012);
+      hitPad.layers.set(HIT_PROXY_LAYER);
+      hitPad.userData = { spatialNodeId: mod.id, moduleGrabId: mod.id };
       const lbl = createOperationalLabelMesh(mod.title ?? desc.title, false, 0.14, 0.02, this.activeSkinId === 'neon_preview', true);
       lbl.position.set(0, 0.068, 0);
-      root.add(arch, anchors, strip, lbl);
+      root.add(arch, anchors, strip, cursor, hitPad, lbl);
       addJacks(-0.048);
 
       return {
@@ -2608,8 +2645,19 @@ export class ModuleBuilder3D {
         nodeIndex,
         typeId: 'AirRibbonTheremin',
         root,
-        hitMesh: strip,
-        update: () => {},
+        hitMesh: hitPad,
+        update: (_timeSec, _portV, normParams) => {
+          const px = normParams.pos_x ?? 0.5;
+          const hy = normParams.height_y ?? 0.4;
+          const pr = normParams.pressure ?? 0.0;
+          const ant = normParams.antenna ?? 0.25;
+          const hold = (normParams.hold ?? 0.0) >= 0.5;
+          const active = pr > 0.1 || hold;
+          cursor.position.set((px - 0.5) * 0.24, 0.008 + (hy - 0.5) * 0.028, 0.014);
+          cursor.scale.set(active ? 1.35 : 0.9, active ? 1.4 : 0.85, 1);
+          cursorMat.opacity = active ? 0.95 : 0.35 + ant * 0.25;
+          stripMat.emissiveIntensity = 0.35 + (active ? 0.95 : 0.0) + ant * 0.45;
+        },
         setColor: (hex: string) => {
           stripMat.color.set(hex);
           stripMat.emissive.set(hex);

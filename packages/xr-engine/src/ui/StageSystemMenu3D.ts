@@ -629,7 +629,7 @@ export class StageSystemMenu3D {
             ];
       this.activeSpecs = [
         ...savedRows,
-        { id: 'folder_tutorials', action: 'open_tutorials', label: 'TUTORIALS & LESSONS ▸', badge: '13 LESSONS', accent: '#38E8DF' },
+        { id: 'folder_tutorials', action: 'open_tutorials', label: 'TUTORIALS & LESSONS ▸', badge: '14 LESSONS', accent: '#38E8DF' },
         { id: 'folder_live_sets', action: 'open_live_sets', label: 'FULL LIVE SETS ▸', badge: '5 SETS', accent: '#FFA502' },
         { id: 'preset_empty', loadSlotId: 'preset_empty', label: 'EMPTY STAGE', badge: 'BLANK', accent: '#E2E8F0' },
         { id: 'back', action: 'back', label: '◀ BACK', accent: '#64748B' }
@@ -666,10 +666,10 @@ export class StageSystemMenu3D {
                 : this.view === 'saved_slot_actions'
                   ? (this.activeSavedSlot?.label ?? 'MANAGE SAVE')
                   : this.view === 'tutorials'
-                    ? 'SELECT CHAPTER (01–13)'
+                    ? 'SELECT CHAPTER (01–14)'
                     : this.view === 'tutorial_chapter'
                       ? (chapterInfo?.title ?? 'SELECT LESSON')
-                      : 'COMPLETE PERFORMANCE RIGS (14–18)';
+                      : 'COMPLETE PERFORMANCE RIGS (15–19)';
       ctx.fillStyle = '#38E8DF';
       ctx.font = textFont(800, 18);
       drawText(ctx, headerTop, 10, 22);
